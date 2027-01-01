@@ -24,7 +24,7 @@
   <style>[x-cloak] { display: none !important; }</style>
 
   <!-- App scripts — load in dependency order, all deferred -->
-  <script>window.__BOOTSTRAP__ = {{BOOTSTRAP_JSON}};</script>
+  <script nonce="{{CSP_NONCE}}">window.__BOOTSTRAP__ = {{BOOTSTRAP_JSON}};</script>
   <script src="/static/js/api.js" defer></script>
   <script src="/static/js/audio.js" defer></script>
   <script src="/static/js/waveform.js" defer></script>
@@ -35,7 +35,7 @@
   <script src="/static/js/views/stats.js" defer></script>
   <script src="/static/js/views/profiles.js" defer></script>
   <!-- Algorithm page: MathJax config up-front; vendored renderers lazy-loaded by algorithm.js -->
-  <script>window.MathJax = { startup: { typeset: false }, options: { enableMenu: false } };</script>
+  <script nonce="{{CSP_NONCE}}">window.MathJax = { startup: { typeset: false }, options: { enableMenu: false } };</script>
   <script src="/static/js/views/algorithm.js" defer></script>
   <script src="/static/js/app.js" defer></script>
   <!-- Alpine.js LAST — auto-starts on load, so all components must be defined first -->
@@ -1564,7 +1564,7 @@
     </div>
   </div>
 
-  <script>
+  <script nonce="{{CSP_NONCE}}">
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.register('/static/sw.js', { updateViaCache: 'none' });
     }

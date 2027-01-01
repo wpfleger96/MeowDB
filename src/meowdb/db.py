@@ -3,9 +3,11 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import secrets
 import shutil
 import sqlite3
 import threading
+import time
 import uuid
 
 from pathlib import Path
@@ -47,6 +49,16 @@ CREATE TABLE IF NOT EXISTS sounds (
 )
 """
 
+# One row per visitor per sound, so a visitor can only move their own vote.
+_CREATE_SOUND_VOTES = """
+CREATE TABLE IF NOT EXISTS sound_votes (
+    sound_id TEXT NOT NULL REFERENCES sounds(id) ON DELETE CASCADE,
+    visitor_id TEXT NOT NULL,
+    is_upvote INTEGER NOT NULL,
+    PRIMARY KEY (sound_id, visitor_id)
+)
+"""
+
 _CREATE_ANIMAL_PHOTOS = """
 CREATE TABLE IF NOT EXISTS animal_photos (
     id TEXT PRIMARY KEY,
@@ -67,6 +79,16 @@ CREATE TABLE IF NOT EXISTS ingest_jobs (
     error TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+)
+"""
+
+# Signed-in browsers. A row is deleted on logout; `password_fingerprint` ties it to the
+# password that created it, so changing MEOWDB_PASSWORD_HASH ends every session.
+_CREATE_AUTH_SESSIONS = """
+CREATE TABLE IF NOT EXISTS auth_sessions (
+    id TEXT PRIMARY KEY,
+    password_fingerprint TEXT NOT NULL,
+    expires_at REAL NOT NULL
 )
 """
 
@@ -118,9 +140,11 @@ class MeowDB:
 
         self._conn.execute(_CREATE_ANIMALS)
         self._conn.execute(_CREATE_SOUNDS)
+        self._conn.execute(_CREATE_SOUND_VOTES)
         self._conn.execute(_CREATE_ANIMAL_PHOTOS)
         self._conn.execute(_CREATE_INGEST_JOBS)
         self._conn.execute(_CREATE_INGEST_SEGMENTS)
+        self._conn.execute(_CREATE_AUTH_SESSIONS)
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_sounds_created_at ON sounds(created_at DESC)"
         )
@@ -376,6 +400,45 @@ class MeowDB:
             except Exception:
                 pass
             raise
+
+    # ------------------------------------------------------------------
+    # Auth sessions
+    # ------------------------------------------------------------------
+
+    def create_auth_session(self, password_fingerprint: str, expires_at: float) -> str:
+        session_id = secrets.token_urlsafe(32)
+        with self._lock:
+            # Sign-in is rare, so it is also when ended sessions get swept.
+            self.delete_stale_auth_sessions(password_fingerprint)
+            self._conn.execute(
+                "INSERT INTO auth_sessions (id, password_fingerprint, expires_at) VALUES (?, ?, ?)",
+                (session_id, password_fingerprint, expires_at),
+            )
+            self._conn.commit()
+        return session_id
+
+    def delete_stale_auth_sessions(self, password_fingerprint: str | None) -> None:
+        """Delete expired sessions and any from another password (all, when none is set)."""
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM auth_sessions WHERE expires_at <= ? OR password_fingerprint IS NOT ?",
+                (time.time(), password_fingerprint),
+            )
+            self._conn.commit()
+
+    def is_auth_session_valid(self, session_id: str, password_fingerprint: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM auth_sessions"
+                " WHERE id = ? AND password_fingerprint = ? AND expires_at > ?",
+                (session_id, password_fingerprint, time.time()),
+            ).fetchone()
+        return row is not None
+
+    def delete_auth_session(self, session_id: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM auth_sessions WHERE id = ?", (session_id,))
+            self._conn.commit()
 
     # ------------------------------------------------------------------
     # Helpers
@@ -736,28 +799,39 @@ class MeowDB:
             self._conn.commit()
         return cursor.rowcount > 0
 
-    def record_feedback(self, sound_id: str, is_upvote: bool) -> bool:
-        # col is always one of the two hardcoded column names below, never user input.
-        col = "upvote_count" if is_upvote else "downvote_count"
-        with self._lock:
-            cursor = self._conn.execute(
-                f"UPDATE sounds SET {col} = {col} + 1 WHERE id = ?",
-                (sound_id,),
-            )
-            self._conn.commit()
-        return cursor.rowcount > 0
+    def cast_vote(self, sound_id: str, visitor_id: str, is_upvote: bool) -> bool:
+        """Set a visitor's vote on a sound: a repeat is a no-op, a change moves their vote.
 
-    def switch_feedback(self, sound_id: str, is_upvote: bool) -> bool:
+        Returns False if the sound does not exist.
+        """
         # inc/dec are always one of the two hardcoded column names below, never user input.
         inc = "upvote_count" if is_upvote else "downvote_count"
         dec = "downvote_count" if is_upvote else "upvote_count"
         with self._lock:
-            cursor = self._conn.execute(
-                f"UPDATE sounds SET {inc} = {inc} + 1, {dec} = MAX({dec} - 1, 0) WHERE id = ?",
-                (sound_id,),
+            if (
+                self._conn.execute("SELECT 1 FROM sounds WHERE id = ?", (sound_id,)).fetchone()
+                is None
+            ):
+                return False
+            row = self._conn.execute(
+                "SELECT is_upvote FROM sound_votes WHERE sound_id = ? AND visitor_id = ?",
+                (sound_id, visitor_id),
+            ).fetchone()
+            if row is not None and bool(row[0]) == is_upvote:
+                return True
+            if row is None:
+                self._conn.execute(f"UPDATE sounds SET {inc} = {inc} + 1 WHERE id = ?", (sound_id,))
+            else:
+                self._conn.execute(
+                    f"UPDATE sounds SET {inc} = {inc} + 1, {dec} = MAX({dec} - 1, 0) WHERE id = ?",
+                    (sound_id,),
+                )
+            self._conn.execute(
+                "INSERT OR REPLACE INTO sound_votes (sound_id, visitor_id, is_upvote) VALUES (?, ?, ?)",
+                (sound_id, visitor_id, is_upvote),
             )
             self._conn.commit()
-        return cursor.rowcount > 0
+        return True
 
     def get_count(self, label_filter: str | None = None, animal_id: str | None = None) -> int:
         with self._lock:

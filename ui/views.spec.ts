@@ -28,6 +28,21 @@ function isDesktop(page: Page): boolean {
 
 const GOTO_OPTS = { waitUntil: 'networkidle' as const };
 
+// Fails any view whose scripts, styles or media the Content-Security-Policy blocks.
+const cspViolations = new WeakMap<Page, string[]>();
+
+test.beforeEach(async ({ page }) => {
+  const violations: string[] = [];
+  cspViolations.set(page, violations);
+  page.on('console', (msg) => {
+    if (/Content Security Policy/i.test(msg.text())) violations.push(msg.text());
+  });
+});
+
+test.afterEach(async ({ page }) => {
+  expect(cspViolations.get(page)).toEqual([]);
+});
+
 test.describe('MeowDB views', () => {
   test('play view', async ({ page }, testInfo) => {
     await page.goto('/', GOTO_OPTS);

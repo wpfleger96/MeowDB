@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import secrets
 
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
@@ -19,6 +20,8 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from meowdb.api import auth
 from meowdb.api.converters import photo_to_response
+from meowdb.api.middleware import SecurityAndLogMiddleware
+from meowdb.api.request_limits import RequestBodyGuard
 from meowdb.api.routers import (
     about,
     animals,
@@ -60,15 +63,15 @@ async def _lifespan(app: FastAPI) -> AsyncGenerator[None]:
             "MEOWDB_CORS_ORIGINS resolved to empty list — all cross-origin requests will be blocked"
         )
 
-    if SESSION_SECRET == _DEFAULT_SESSION_SECRET and not IS_LOCALHOST:
-        _logger.warning(
-            "MEOWDB_SESSION_SECRET is using the default value — session cookies are forgeable"
-        )
+    if SESSION_SECRET.strip() in ("", _DEFAULT_SESSION_SECRET) and not IS_LOCALHOST:
+        raise RuntimeError("MEOWDB_SESSION_SECRET must be set to a random value off localhost")
 
     for directory in (DATA_DIR, WAV_DIR, MP3_DIR, STAGING_DIR, PHOTOS_DIR):
         directory.mkdir(parents=True, exist_ok=True)
 
     app.state.db = MeowDB(DB_PATH)
+    # Otherwise switching the password back would revive sessions made under it.
+    app.state.db.delete_stale_auth_sessions(auth.password_fingerprint())
     yield
     app.state.db.close()
 
@@ -87,9 +90,19 @@ class _NoCacheStaticMiddleware(BaseHTTPMiddleware):
 
 
 def create_app() -> FastAPI:
-    app = FastAPI(title="MeowDB", lifespan=_lifespan)
+    # API docs only for local development; the public site doesn't advertise its API.
+    docs = IS_LOCALHOST
+    app = FastAPI(
+        title="MeowDB",
+        lifespan=_lifespan,
+        docs_url="/docs" if docs else None,
+        redoc_url="/redoc" if docs else None,
+        openapi_url="/openapi.json" if docs else None,
+    )
 
     app.add_middleware(_NoCacheStaticMiddleware)
+    # Added before SessionMiddleware so it runs inside it and can read the session.
+    app.add_middleware(RequestBodyGuard)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=CORS_ORIGINS,
@@ -100,10 +113,11 @@ def create_app() -> FastAPI:
     app.add_middleware(
         SessionMiddleware,
         secret_key=SESSION_SECRET,
-        max_age=7 * 24 * 3600,
+        max_age=auth.SESSION_MAX_AGE_SECONDS,
         https_only=not IS_LOCALHOST,
         same_site="lax",
     )
+    app.add_middleware(SecurityAndLogMiddleware)
 
     app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
 
@@ -126,6 +140,8 @@ def create_app() -> FastAPI:
     @app.get("/{full_path:path}", include_in_schema=False)
     async def spa_catch_all(full_path: str, request: Request) -> HTMLResponse:
         html = _INDEX_HTML.read_text(encoding="utf-8").replace("{{UPLOAD_ACCEPT}}", UPLOAD_ACCEPT)
+        request.state.csp_nonce = secrets.token_urlsafe(16)
+        html = html.replace("{{CSP_NONCE}}", request.state.csp_nonce)
         bootstrap_json, preload = "null", ""
         try:
             db = request.app.state.db

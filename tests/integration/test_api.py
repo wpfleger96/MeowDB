@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import platform
 import re
 import shutil
 import sqlite3
+import time
 import warnings
 
+from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import patch
 
@@ -23,6 +26,7 @@ with warnings.catch_warnings():
     from starlette.testclient import TestClient
 
 from meowdb.api.app import create_app
+from meowdb.api.request_limits import MAX_BODY_BYTES, MAX_PHOTO_BYTES
 
 _TEST_PASSWORD = "hunter2"
 _TEST_HASH = bcrypt.hashpw(_TEST_PASSWORD.encode(), bcrypt.gensalt()).decode()
@@ -390,9 +394,7 @@ def test_feedback_not_found(client):
 def test_feedback_switch_vote(seeded_client):
     sound_id = seeded_client.get("/api/sounds").json()["items"][0]["id"]
     seeded_client.post(f"/api/sounds/{sound_id}/feedback", json={"vote": "up"})
-    resp = seeded_client.post(
-        f"/api/sounds/{sound_id}/feedback", json={"vote": "down", "previous": "up"}
-    )
+    resp = seeded_client.post(f"/api/sounds/{sound_id}/feedback", json={"vote": "down"})
     assert resp.status_code == 204
     data = seeded_client.get("/api/sounds").json()["items"][0]
     assert data["upvote_count"] == 0
@@ -420,6 +422,7 @@ def test_list_sounds_sort_most_downvoted(seeded_client, tmp_dirs):
     )
     seeded_client.post(f"/api/sounds/{sound_id_1}/feedback", json={"vote": "down"})
     seeded_client.post(f"/api/sounds/{sound_id_2}/feedback", json={"vote": "down"})
+    seeded_client.cookies.clear()  # a second visitor
     seeded_client.post(f"/api/sounds/{sound_id_2}/feedback", json={"vote": "down"})
 
     resp = seeded_client.get("/api/sounds?sort=most_downvoted")
@@ -449,6 +452,7 @@ def test_list_sounds_sort_most_upvoted(seeded_client, tmp_dirs):
         }
     )
     seeded_client.post(f"/api/sounds/{sound_id_1}/feedback", json={"vote": "up"})
+    seeded_client.cookies.clear()  # a second visitor
     seeded_client.post(f"/api/sounds/{sound_id_1}/feedback", json={"vote": "up"})
     seeded_client.post(f"/api/sounds/{sound_id_2}/feedback", json={"vote": "up"})
 
@@ -957,6 +961,32 @@ def test_login_grants_access_to_protected_endpoint(auth_client):
 
 
 @pytest.mark.integration
+def test_form_encoded_ingest_without_session_returns_401(auth_client):
+    resp = auth_client.post(
+        "/api/ingest",
+        content=b"a=" + b"x" * 4096,
+        headers={"content-type": "application/x-www-form-urlencoded"},
+    )
+    assert resp.status_code == 401
+
+
+@pytest.mark.integration
+def test_oversized_declared_upload_without_session_returns_json_401(auth_client):
+    animal_id = auth_client.app.state.db.get_animals()[0]["id"]
+    resp = auth_client.post(
+        f"/api/animals/{animal_id}/photos",
+        content=b"x" * (5 * 1024 * 1024),
+        headers={
+            "content-type": "multipart/form-data; boundary=x",
+            "origin": "http://localhost:8000",
+        },
+    )
+    assert resp.status_code == 401
+    assert resp.json() == {"detail": "Authentication required"}
+    assert resp.headers["access-control-allow-origin"] == "http://localhost:8000"
+
+
+@pytest.mark.integration
 def test_ingest_requires_auth(auth_client, silent_wav_bytes):
     wav_bytes = silent_wav_bytes
     resp = auth_client.post(
@@ -1019,10 +1049,145 @@ def test_brute_force_lockout_expires(auth_client):
     with mock_patch("meowdb.api.auth.time") as mock_time:
         mock_time.time.return_value = real_time + 31
         resp = auth_client.post("/api/auth/login", json={"password": "wrong"})
-        # After expiry, attempt counter resets and we get 401 (not 429)
+        # After expiry one more attempt is allowed and checked (401, not 429)
         assert resp.status_code == 401
 
     auth_module._failed_attempts.clear()
+
+
+@pytest.mark.integration
+def test_repeat_lockout_doubles(auth_client):
+    from meowdb.api import auth as auth_module
+
+    auth_module._failed_attempts.clear()
+    for _ in range(5):
+        auth_client.post("/api/auth/login", json={"password": "wrong"})
+
+    start = time.time()
+    with patch("meowdb.api.auth.time") as mock_time:
+        mock_time.time.return_value = start + 31
+        assert auth_client.post("/api/auth/login", json={"password": "wrong"}).status_code == 401
+        # The sixth failure locks for 60 s, not a fresh 30 s
+        mock_time.time.return_value = start + 31 + 45
+        resp = auth_client.post("/api/auth/login", json={"password": _TEST_PASSWORD})
+        assert resp.status_code == 429
+
+    auth_module._failed_attempts.clear()
+
+
+@pytest.mark.integration
+def test_failure_record_over_an_hour_old_is_dropped(auth_client):
+    from meowdb.api import auth as auth_module
+
+    auth_module._failed_attempts.clear()
+    for _ in range(5):
+        auth_client.post("/api/auth/login", json={"password": "wrong"})
+
+    with patch("meowdb.api.auth.time") as mock_time:
+        mock_time.time.return_value = time.time() + 3601
+        resp = auth_client.post("/api/auth/login", json={"password": "wrong"})
+
+    assert resp.status_code == 401
+    assert auth_module._failed_attempts.popitem()[1][0] == 1
+
+
+@pytest.mark.unit
+def test_failure_records_evict_oldest_past_cap():
+    from meowdb.api import auth as auth_module
+
+    auth_module._failed_attempts.clear()
+    with patch("meowdb.api.auth._MAX_TRACKED_ADDRESSES", 3):
+        for ip in ("a", "b", "c", "a", "d"):
+            auth_module._record_failure(ip)
+
+    assert list(auth_module._failed_attempts) == ["c", "a", "d"]
+    auth_module._failed_attempts.clear()
+
+
+@pytest.mark.integration
+def test_second_login_deletes_previous_session_row(auth_client):
+    auth_client.post("/api/auth/login", json={"password": _TEST_PASSWORD})
+    auth_client.post("/api/auth/login", json={"password": _TEST_PASSWORD})
+
+    db = auth_client.app.state.db
+    assert db._conn.execute("SELECT COUNT(*) FROM auth_sessions").fetchone()[0] == 1
+
+
+@pytest.mark.unit
+def test_startup_sweep_removes_other_password_and_expired_sessions(tmp_path):
+    from meowdb.db import MeowDB
+
+    db = MeowDB(tmp_path / "db.sqlite")
+    keep = db.create_auth_session("current", time.time() + 60)
+    db._conn.executemany(
+        "INSERT INTO auth_sessions VALUES (?, ?, ?)",
+        [("old", "previous", time.time() + 60), ("expired", "current", time.time() - 1)],
+    )
+    db.delete_stale_auth_sessions("current")
+
+    rows = db._conn.execute("SELECT id FROM auth_sessions").fetchall()
+    assert [r[0] for r in rows] == [keep]
+
+    db.delete_stale_auth_sessions(None)
+    assert db._conn.execute("SELECT COUNT(*) FROM auth_sessions").fetchone()[0] == 0
+    db.close()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("header", "logged"),
+    [("203.0.113.7", "203.0.113.7"), ('1.2.3.4" injected', "testclient")],
+)
+def test_login_failure_logs_valid_cf_address_only(auth_client, caplog, header, logged):
+    from meowdb.api import auth as auth_module
+
+    auth_module._failed_attempts.clear()
+    with caplog.at_level("WARNING", logger="meowdb.api.auth"):
+        auth_client.post(
+            "/api/auth/login", json={"password": "wrong"}, headers={"cf-connecting-ip": header}
+        )
+
+    assert f"Login failure from {logged} (attempt 1)" in caplog.text
+    auth_module._failed_attempts.clear()
+
+
+@pytest.mark.integration
+def test_copied_cookie_after_logout_returns_401(auth_client):
+    auth_client.post("/api/auth/login", json={"password": _TEST_PASSWORD})
+    copied = dict(auth_client.cookies)
+
+    auth_client.post("/api/auth/logout")
+    auth_client.cookies.update(copied)
+
+    resp = auth_client.patch("/api/sounds/nonexistent-id", json={"labels": ["test"]})
+    assert resp.status_code == 401
+
+
+@pytest.mark.integration
+def test_password_change_ends_existing_sessions_401(auth_client):
+    auth_client.post("/api/auth/login", json={"password": _TEST_PASSWORD})
+    new_hash = bcrypt.hashpw(b"a-new-password", bcrypt.gensalt()).decode()
+
+    with patch("meowdb.api.auth.PASSWORD_HASH", new_hash):
+        resp = auth_client.patch("/api/sounds/nonexistent-id", json={"labels": ["test"]})
+        status = auth_client.get("/api/auth/status").json()
+
+    assert resp.status_code == 401
+    assert status["authenticated"] is False
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("secret", ["", "   ", "local-dev-secret-not-for-production"])
+def test_startup_off_localhost_without_session_secret_fails(tmp_dirs, secret):
+    with (
+        patch("meowdb.api.app.DB_PATH", tmp_dirs["db"]),
+        patch("meowdb.api.app.DATA_DIR", tmp_dirs["data"]),
+        patch("meowdb.api.app.SESSION_SECRET", secret),
+        patch("meowdb.api.app.IS_LOCALHOST", False),
+        pytest.raises(RuntimeError, match="MEOWDB_SESSION_SECRET"),
+        TestClient(create_app()),
+    ):
+        pass
 
 
 @pytest.mark.integration
@@ -1379,6 +1544,52 @@ def test_animal_photo_upload_requires_auth(auth_client, tmp_dirs):
 
 
 @pytest.mark.integration
+def test_animal_photo_upload_unreadable_image_returns_400(client, tmp_dirs):
+    photos_dir = tmp_dirs["data"] / "photos"
+    photos_dir.mkdir(parents=True, exist_ok=True)
+    animal_id = client.app.state.db.get_animals()[0]["id"]
+
+    with patch("meowdb.api.routers.animals.PHOTOS_DIR", photos_dir):
+        resp = client.post(
+            f"/api/animals/{animal_id}/photos",
+            files={"file": ("cat.jpg", b"<html>not an image</html>", "image/jpeg")},
+        )
+
+    assert resp.status_code == 400
+    assert list(photos_dir.iterdir()) == []
+    assert client.app.state.db.get_photos(animal_id=animal_id) == []
+
+
+@pytest.mark.integration
+def test_json_body_without_length_over_limit_returns_413(client):
+    def chunks() -> Iterator[bytes]:
+        for _ in range(3):
+            yield b" " * (MAX_BODY_BYTES // 2)
+
+    resp = client.post(
+        "/api/auth/login", content=chunks(), headers={"content-type": "application/json"}
+    )
+
+    assert resp.status_code == 413
+
+
+@pytest.mark.integration
+def test_animal_photo_upload_over_limit_returns_413(client, tmp_dirs):
+    photos_dir = tmp_dirs["data"] / "photos"
+    photos_dir.mkdir(parents=True, exist_ok=True)
+    animal_id = client.app.state.db.get_animals()[0]["id"]
+
+    with patch("meowdb.api.routers.animals.PHOTOS_DIR", photos_dir):
+        resp = client.post(
+            f"/api/animals/{animal_id}/photos",
+            files={"file": ("cat.png", b"x" * (MAX_PHOTO_BYTES + 1), "image/png")},
+        )
+
+    assert resp.status_code == 413
+    assert list(photos_dir.iterdir()) == []
+
+
+@pytest.mark.integration
 def test_animal_photo_random_empty_returns_404(client):
     animal_id = client.app.state.db.get_animals()[0]["id"]
     resp = client.get(f"/api/animals/{animal_id}/photos/random")
@@ -1699,3 +1910,150 @@ def test_create_animal_unknown_species_rejected(client):
     resp = client.post("/api/animals", json={"name": "Rex", "species": "Cat"})
     assert resp.status_code == 201
     assert resp.json()["species"] == "cat"
+
+
+def _first_sound_id(client) -> str:
+    return str(client.get("/api/sounds").json()["items"][0]["id"])
+
+
+@pytest.mark.integration
+def test_feedback_issues_visitor_cookie(seeded_client):
+    resp = seeded_client.post(
+        f"/api/sounds/{_first_sound_id(seeded_client)}/feedback", json={"vote": "up"}
+    )
+    assert resp.status_code == 204
+    cookie = resp.headers["set-cookie"]
+    assert cookie.startswith("meowdb_visitor=")
+    assert "HttpOnly" in cookie
+
+
+@pytest.mark.integration
+def test_feedback_repeat_vote_counts_once(seeded_client):
+    sound_id = _first_sound_id(seeded_client)
+    seeded_client.post(f"/api/sounds/{sound_id}/feedback", json={"vote": "up"})
+    seeded_client.post(f"/api/sounds/{sound_id}/feedback", json={"vote": "up"})
+    assert seeded_client.get("/api/sounds").json()["items"][0]["upvote_count"] == 1
+
+
+@pytest.mark.integration
+def test_feedback_claimed_previous_cannot_remove_others_vote(seeded_client):
+    sound_id = _first_sound_id(seeded_client)
+    seeded_client.post(f"/api/sounds/{sound_id}/feedback", json={"vote": "up"})
+    seeded_client.cookies.clear()
+    seeded_client.post(f"/api/sounds/{sound_id}/feedback", json={"vote": "down", "previous": "up"})
+    data = seeded_client.get("/api/sounds").json()["items"][0]
+    assert data["upvote_count"] == 1
+    assert data["downvote_count"] == 1
+
+
+@pytest.mark.integration
+def test_feedback_forged_cookie_gets_new_visitor(seeded_client):
+    sound_id = _first_sound_id(seeded_client)
+    seeded_client.cookies.set("meowdb_visitor", "not-a-visitor-id")
+    resp = seeded_client.post(f"/api/sounds/{sound_id}/feedback", json={"vote": "up"})
+    assert "meowdb_visitor=" in resp.headers["set-cookie"]
+
+
+@pytest.mark.integration
+def test_play_over_limit_returns_429(seeded_client):
+    sound_id = _first_sound_id(seeded_client)
+    statuses = [seeded_client.post(f"/api/sounds/{sound_id}/play").status_code for _ in range(61)]
+    assert statuses[:60] == [204] * 60
+    assert statuses[60] == 429
+
+
+@pytest.mark.integration
+def test_feedback_over_limit_returns_429(seeded_client):
+    sound_id = _first_sound_id(seeded_client)
+    statuses = [
+        seeded_client.post(f"/api/sounds/{sound_id}/feedback", json={"vote": "up"}).status_code
+        for _ in range(31)
+    ]
+    assert statuses[:30] == [204] * 30
+    assert statuses[30] == 429
+
+
+@pytest.mark.integration
+def test_list_sounds_unknown_sort_returns_400(client):
+    resp = client.get("/api/sounds?sort=bogus")
+    assert resp.status_code == 400
+
+
+@pytest.mark.integration
+def test_api_docs_disabled_off_localhost(tmp_dirs):
+    with (
+        patch("meowdb.api.app.DB_PATH", tmp_dirs["db"]),
+        patch("meowdb.api.app.DATA_DIR", tmp_dirs["data"]),
+        patch("meowdb.api.app.WAV_DIR", tmp_dirs["wav"]),
+        patch("meowdb.api.app.MP3_DIR", tmp_dirs["mp3"]),
+        patch("meowdb.api.app.STAGING_DIR", tmp_dirs["staging"]),
+        patch("meowdb.api.app._STATIC_DIR", tmp_dirs["static"]),
+        patch("meowdb.api.app._INDEX_HTML", tmp_dirs["static"] / "index.html"),
+        patch("meowdb.api.app.IS_LOCALHOST", False),
+        patch("meowdb.api.app.SESSION_SECRET", "test-secret-key"),
+        TestClient(create_app()) as tc,
+    ):
+        for path in ("/docs", "/redoc", "/openapi.json"):
+            resp = tc.get(path)
+            assert "swagger" not in resp.text.lower()
+            assert "redoc" not in resp.text.lower()
+            assert '"openapi"' not in resp.text
+
+
+@pytest.mark.integration
+def test_api_docs_enabled_on_localhost(client):
+    assert client.get("/docs").status_code == 200
+    assert client.get("/openapi.json").json()["info"]["title"] == "MeowDB"
+
+
+@pytest.mark.integration
+def test_security_headers_on_api_response(client):
+    resp = client.get("/health")
+    csp = resp.headers["content-security-policy"]
+    assert "frame-ancestors 'none'" in csp
+    assert "nonce-" not in csp
+    assert resp.headers["x-frame-options"] == "DENY"
+    assert resp.headers["referrer-policy"] == "strict-origin-when-cross-origin"
+    assert "microphone=(self)" in resp.headers["permissions-policy"]
+
+
+@pytest.mark.integration
+def test_spa_inline_scripts_carry_csp_nonce(client, tmp_dirs):
+    (tmp_dirs["static"] / "index.html").write_text(
+        '<script nonce="{{CSP_NONCE}}">window.__BOOTSTRAP__ = {{BOOTSTRAP_JSON}};</script>'
+    )
+    resp = client.get("/")
+    match = re.search(r'nonce="([^"]+)"', resp.text)
+    assert match is not None
+    nonce = match.group(1)
+    assert f"'nonce-{nonce}'" in resp.headers["content-security-policy"]
+    assert (
+        client.get("/").headers["content-security-policy"]
+        != resp.headers["content-security-policy"]
+    )
+
+
+@pytest.mark.integration
+def test_request_log_uses_cloudflare_address(client, caplog):
+    with (
+        patch("meowdb.api.middleware._client_ip", return_value="203.0.113.7"),
+        caplog.at_level(logging.INFO, logger="meowdb.access"),
+    ):
+        client.get("/health")
+    assert any(r.getMessage().startswith('203.0.113.7 "GET /health" 200') for r in caplog.records)
+
+
+@pytest.mark.integration
+def test_rate_limit_table_evicts_oldest_address_at_cap():
+    import asyncio
+
+    from types import SimpleNamespace
+
+    from meowdb.api import limits
+
+    limit = limits.RateLimit(limit=1, window=60)
+    with patch("meowdb.api.limits._MAX_TRACKED", 3):
+        for ip in ("a", "b", "c", "d"):
+            with patch("meowdb.api.limits._client_ip", return_value=ip):
+                asyncio.run(limit(SimpleNamespace()))  # type: ignore[arg-type]
+    assert list(limit._hits) == ["b", "c", "d"]
