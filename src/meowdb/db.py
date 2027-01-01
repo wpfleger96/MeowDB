@@ -49,6 +49,16 @@ CREATE TABLE IF NOT EXISTS sounds (
 )
 """
 
+# One row per visitor per sound, so a visitor can only move their own vote.
+_CREATE_SOUND_VOTES = """
+CREATE TABLE IF NOT EXISTS sound_votes (
+    sound_id TEXT NOT NULL REFERENCES sounds(id) ON DELETE CASCADE,
+    visitor_id TEXT NOT NULL,
+    is_upvote INTEGER NOT NULL,
+    PRIMARY KEY (sound_id, visitor_id)
+)
+"""
+
 _CREATE_ANIMAL_PHOTOS = """
 CREATE TABLE IF NOT EXISTS animal_photos (
     id TEXT PRIMARY KEY,
@@ -130,6 +140,7 @@ class MeowDB:
 
         self._conn.execute(_CREATE_ANIMALS)
         self._conn.execute(_CREATE_SOUNDS)
+        self._conn.execute(_CREATE_SOUND_VOTES)
         self._conn.execute(_CREATE_ANIMAL_PHOTOS)
         self._conn.execute(_CREATE_INGEST_JOBS)
         self._conn.execute(_CREATE_INGEST_SEGMENTS)
@@ -788,28 +799,39 @@ class MeowDB:
             self._conn.commit()
         return cursor.rowcount > 0
 
-    def record_feedback(self, sound_id: str, is_upvote: bool) -> bool:
-        # col is always one of the two hardcoded column names below, never user input.
-        col = "upvote_count" if is_upvote else "downvote_count"
-        with self._lock:
-            cursor = self._conn.execute(
-                f"UPDATE sounds SET {col} = {col} + 1 WHERE id = ?",
-                (sound_id,),
-            )
-            self._conn.commit()
-        return cursor.rowcount > 0
+    def cast_vote(self, sound_id: str, visitor_id: str, is_upvote: bool) -> bool:
+        """Set a visitor's vote on a sound: a repeat is a no-op, a change moves their vote.
 
-    def switch_feedback(self, sound_id: str, is_upvote: bool) -> bool:
+        Returns False if the sound does not exist.
+        """
         # inc/dec are always one of the two hardcoded column names below, never user input.
         inc = "upvote_count" if is_upvote else "downvote_count"
         dec = "downvote_count" if is_upvote else "upvote_count"
         with self._lock:
-            cursor = self._conn.execute(
-                f"UPDATE sounds SET {inc} = {inc} + 1, {dec} = MAX({dec} - 1, 0) WHERE id = ?",
-                (sound_id,),
+            if (
+                self._conn.execute("SELECT 1 FROM sounds WHERE id = ?", (sound_id,)).fetchone()
+                is None
+            ):
+                return False
+            row = self._conn.execute(
+                "SELECT is_upvote FROM sound_votes WHERE sound_id = ? AND visitor_id = ?",
+                (sound_id, visitor_id),
+            ).fetchone()
+            if row is not None and bool(row[0]) == is_upvote:
+                return True
+            if row is None:
+                self._conn.execute(f"UPDATE sounds SET {inc} = {inc} + 1 WHERE id = ?", (sound_id,))
+            else:
+                self._conn.execute(
+                    f"UPDATE sounds SET {inc} = {inc} + 1, {dec} = MAX({dec} - 1, 0) WHERE id = ?",
+                    (sound_id,),
+                )
+            self._conn.execute(
+                "INSERT OR REPLACE INTO sound_votes (sound_id, visitor_id, is_upvote) VALUES (?, ?, ?)",
+                (sound_id, visitor_id, is_upvote),
             )
             self._conn.commit()
-        return cursor.rowcount > 0
+        return True
 
     def get_count(self, label_filter: str | None = None, animal_id: str | None = None) -> int:
         with self._lock:

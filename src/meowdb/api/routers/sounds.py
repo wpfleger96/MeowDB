@@ -6,13 +6,19 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from starlette.concurrency import run_in_threadpool
 
 from meowdb.api.auth import require_auth
+from meowdb.api.limits import RateLimit
 from meowdb.api.models import FeedbackRequest, SoundListResponse, SoundResponse, UpdateSoundRequest
 from meowdb.api.streaming import safe_path
+from meowdb.api.visitor import visitor_id
 from meowdb.config import MP3_DIR, WAV_DIR
 from meowdb.similarity import update_library_uniqueness
 from meowdb.storage import delete_from_s3, is_s3_enabled, is_s3_key, mp3_key, wav_key
 
 router = APIRouter()
+
+# Per client address: generous for someone mashing the MEOW button, tight for a script.
+_play_limit = RateLimit(limit=60, window=60)
+_vote_limit = RateLimit(limit=30, window=60)
 
 
 def _sound_to_response(sound: dict) -> SoundResponse:  # type: ignore[type-arg]
@@ -76,9 +82,12 @@ async def list_sounds(
     limit = max(1, min(limit, 500))
     offset = max(0, offset)
     label_filter = label[0] if label else None
-    rows = db.get_all(
-        sort=sort, label_filter=label_filter, animal_id=animal_id, limit=limit, offset=offset
-    )
+    try:
+        rows = db.get_all(
+            sort=sort, label_filter=label_filter, animal_id=animal_id, limit=limit, offset=offset
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     total = db.get_count(label_filter=label_filter, animal_id=animal_id)
     items = [_sound_to_response(s) for s in rows]
     return SoundListResponse(items=items, total=total, limit=limit, offset=offset)
@@ -142,7 +151,7 @@ async def delete_sound(
     return Response(status_code=204)
 
 
-@router.post("/sounds/{sound_id}/play", status_code=204)
+@router.post("/sounds/{sound_id}/play", status_code=204, dependencies=[Depends(_play_limit)])
 async def play_sound(sound_id: str, request: Request) -> Response:
     db = request.app.state.db
     if not db.increment_play_count(sound_id):
@@ -150,14 +159,13 @@ async def play_sound(sound_id: str, request: Request) -> Response:
     return Response(status_code=204)
 
 
-@router.post("/sounds/{sound_id}/feedback", status_code=204)
-async def feedback_sound(sound_id: str, body: FeedbackRequest, request: Request) -> Response:
-    db = request.app.state.db
-    is_upvote = body.vote == "up"
-    if body.previous and body.previous != body.vote:
-        ok = db.switch_feedback(sound_id, is_upvote=is_upvote)
-    else:
-        ok = db.record_feedback(sound_id, is_upvote=is_upvote)
-    if not ok:
+# Returns None rather than a Response so FastAPI keeps visitor_id's Set-Cookie header.
+@router.post("/sounds/{sound_id}/feedback", status_code=204, dependencies=[Depends(_vote_limit)])
+async def feedback_sound(
+    sound_id: str,
+    body: FeedbackRequest,
+    request: Request,
+    visitor: str = Depends(visitor_id),
+) -> None:
+    if not request.app.state.db.cast_vote(sound_id, visitor, is_upvote=body.vote == "up"):
         raise HTTPException(status_code=404, detail="Sound not found")
-    return Response(status_code=204)

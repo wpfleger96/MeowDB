@@ -160,8 +160,7 @@ function playView() {
       if (!this.currentSound || this.feedbackGiven === vote) return;
       const previous = this.feedbackGiven;
       this.feedbackGiven = vote;
-      const body = previous ? { vote, previous } : { vote };
-      recordFeedback(this.currentSound.id, body)
+      recordFeedback(this.currentSound.id, vote)
         .then(() => {
           showToast(vote === 'up' ? 'Upvoted!' : 'Downvoted', vote === 'up' ? 'success' : 'info');
         })

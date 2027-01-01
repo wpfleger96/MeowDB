@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import platform
 import re
 import shutil
@@ -393,9 +394,7 @@ def test_feedback_not_found(client):
 def test_feedback_switch_vote(seeded_client):
     sound_id = seeded_client.get("/api/sounds").json()["items"][0]["id"]
     seeded_client.post(f"/api/sounds/{sound_id}/feedback", json={"vote": "up"})
-    resp = seeded_client.post(
-        f"/api/sounds/{sound_id}/feedback", json={"vote": "down", "previous": "up"}
-    )
+    resp = seeded_client.post(f"/api/sounds/{sound_id}/feedback", json={"vote": "down"})
     assert resp.status_code == 204
     data = seeded_client.get("/api/sounds").json()["items"][0]
     assert data["upvote_count"] == 0
@@ -423,6 +422,7 @@ def test_list_sounds_sort_most_downvoted(seeded_client, tmp_dirs):
     )
     seeded_client.post(f"/api/sounds/{sound_id_1}/feedback", json={"vote": "down"})
     seeded_client.post(f"/api/sounds/{sound_id_2}/feedback", json={"vote": "down"})
+    seeded_client.cookies.clear()  # a second visitor
     seeded_client.post(f"/api/sounds/{sound_id_2}/feedback", json={"vote": "down"})
 
     resp = seeded_client.get("/api/sounds?sort=most_downvoted")
@@ -452,6 +452,7 @@ def test_list_sounds_sort_most_upvoted(seeded_client, tmp_dirs):
         }
     )
     seeded_client.post(f"/api/sounds/{sound_id_1}/feedback", json={"vote": "up"})
+    seeded_client.cookies.clear()  # a second visitor
     seeded_client.post(f"/api/sounds/{sound_id_1}/feedback", json={"vote": "up"})
     seeded_client.post(f"/api/sounds/{sound_id_2}/feedback", json={"vote": "up"})
 
@@ -1909,3 +1910,150 @@ def test_create_animal_unknown_species_rejected(client):
     resp = client.post("/api/animals", json={"name": "Rex", "species": "Cat"})
     assert resp.status_code == 201
     assert resp.json()["species"] == "cat"
+
+
+def _first_sound_id(client) -> str:
+    return str(client.get("/api/sounds").json()["items"][0]["id"])
+
+
+@pytest.mark.integration
+def test_feedback_issues_visitor_cookie(seeded_client):
+    resp = seeded_client.post(
+        f"/api/sounds/{_first_sound_id(seeded_client)}/feedback", json={"vote": "up"}
+    )
+    assert resp.status_code == 204
+    cookie = resp.headers["set-cookie"]
+    assert cookie.startswith("meowdb_visitor=")
+    assert "HttpOnly" in cookie
+
+
+@pytest.mark.integration
+def test_feedback_repeat_vote_counts_once(seeded_client):
+    sound_id = _first_sound_id(seeded_client)
+    seeded_client.post(f"/api/sounds/{sound_id}/feedback", json={"vote": "up"})
+    seeded_client.post(f"/api/sounds/{sound_id}/feedback", json={"vote": "up"})
+    assert seeded_client.get("/api/sounds").json()["items"][0]["upvote_count"] == 1
+
+
+@pytest.mark.integration
+def test_feedback_claimed_previous_cannot_remove_others_vote(seeded_client):
+    sound_id = _first_sound_id(seeded_client)
+    seeded_client.post(f"/api/sounds/{sound_id}/feedback", json={"vote": "up"})
+    seeded_client.cookies.clear()
+    seeded_client.post(f"/api/sounds/{sound_id}/feedback", json={"vote": "down", "previous": "up"})
+    data = seeded_client.get("/api/sounds").json()["items"][0]
+    assert data["upvote_count"] == 1
+    assert data["downvote_count"] == 1
+
+
+@pytest.mark.integration
+def test_feedback_forged_cookie_gets_new_visitor(seeded_client):
+    sound_id = _first_sound_id(seeded_client)
+    seeded_client.cookies.set("meowdb_visitor", "not-a-visitor-id")
+    resp = seeded_client.post(f"/api/sounds/{sound_id}/feedback", json={"vote": "up"})
+    assert "meowdb_visitor=" in resp.headers["set-cookie"]
+
+
+@pytest.mark.integration
+def test_play_over_limit_returns_429(seeded_client):
+    sound_id = _first_sound_id(seeded_client)
+    statuses = [seeded_client.post(f"/api/sounds/{sound_id}/play").status_code for _ in range(61)]
+    assert statuses[:60] == [204] * 60
+    assert statuses[60] == 429
+
+
+@pytest.mark.integration
+def test_feedback_over_limit_returns_429(seeded_client):
+    sound_id = _first_sound_id(seeded_client)
+    statuses = [
+        seeded_client.post(f"/api/sounds/{sound_id}/feedback", json={"vote": "up"}).status_code
+        for _ in range(31)
+    ]
+    assert statuses[:30] == [204] * 30
+    assert statuses[30] == 429
+
+
+@pytest.mark.integration
+def test_list_sounds_unknown_sort_returns_400(client):
+    resp = client.get("/api/sounds?sort=bogus")
+    assert resp.status_code == 400
+
+
+@pytest.mark.integration
+def test_api_docs_disabled_off_localhost(tmp_dirs):
+    with (
+        patch("meowdb.api.app.DB_PATH", tmp_dirs["db"]),
+        patch("meowdb.api.app.DATA_DIR", tmp_dirs["data"]),
+        patch("meowdb.api.app.WAV_DIR", tmp_dirs["wav"]),
+        patch("meowdb.api.app.MP3_DIR", tmp_dirs["mp3"]),
+        patch("meowdb.api.app.STAGING_DIR", tmp_dirs["staging"]),
+        patch("meowdb.api.app._STATIC_DIR", tmp_dirs["static"]),
+        patch("meowdb.api.app._INDEX_HTML", tmp_dirs["static"] / "index.html"),
+        patch("meowdb.api.app.IS_LOCALHOST", False),
+        patch("meowdb.api.app.SESSION_SECRET", "test-secret-key"),
+        TestClient(create_app()) as tc,
+    ):
+        for path in ("/docs", "/redoc", "/openapi.json"):
+            resp = tc.get(path)
+            assert "swagger" not in resp.text.lower()
+            assert "redoc" not in resp.text.lower()
+            assert '"openapi"' not in resp.text
+
+
+@pytest.mark.integration
+def test_api_docs_enabled_on_localhost(client):
+    assert client.get("/docs").status_code == 200
+    assert client.get("/openapi.json").json()["info"]["title"] == "MeowDB"
+
+
+@pytest.mark.integration
+def test_security_headers_on_api_response(client):
+    resp = client.get("/health")
+    csp = resp.headers["content-security-policy"]
+    assert "frame-ancestors 'none'" in csp
+    assert "nonce-" not in csp
+    assert resp.headers["x-frame-options"] == "DENY"
+    assert resp.headers["referrer-policy"] == "strict-origin-when-cross-origin"
+    assert "microphone=(self)" in resp.headers["permissions-policy"]
+
+
+@pytest.mark.integration
+def test_spa_inline_scripts_carry_csp_nonce(client, tmp_dirs):
+    (tmp_dirs["static"] / "index.html").write_text(
+        '<script nonce="{{CSP_NONCE}}">window.__BOOTSTRAP__ = {{BOOTSTRAP_JSON}};</script>'
+    )
+    resp = client.get("/")
+    match = re.search(r'nonce="([^"]+)"', resp.text)
+    assert match is not None
+    nonce = match.group(1)
+    assert f"'nonce-{nonce}'" in resp.headers["content-security-policy"]
+    assert (
+        client.get("/").headers["content-security-policy"]
+        != resp.headers["content-security-policy"]
+    )
+
+
+@pytest.mark.integration
+def test_request_log_uses_cloudflare_address(client, caplog):
+    with (
+        patch("meowdb.api.middleware._client_ip", return_value="203.0.113.7"),
+        caplog.at_level(logging.INFO, logger="meowdb.access"),
+    ):
+        client.get("/health")
+    assert any(r.getMessage().startswith('203.0.113.7 "GET /health" 200') for r in caplog.records)
+
+
+@pytest.mark.integration
+def test_rate_limit_table_evicts_oldest_address_at_cap():
+    import asyncio
+
+    from types import SimpleNamespace
+
+    from meowdb.api import limits
+
+    limit = limits.RateLimit(limit=1, window=60)
+    with patch("meowdb.api.limits._MAX_TRACKED", 3):
+        for ip in ("a", "b", "c", "d"):
+            with patch("meowdb.api.limits._client_ip", return_value=ip):
+                asyncio.run(limit(SimpleNamespace()))  # type: ignore[arg-type]
+    assert list(limit._hits) == ["b", "c", "d"]

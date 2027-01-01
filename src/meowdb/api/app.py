@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import secrets
 
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
@@ -19,6 +20,7 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from meowdb.api import auth
 from meowdb.api.converters import photo_to_response
+from meowdb.api.middleware import SecurityAndLogMiddleware
 from meowdb.api.request_limits import RequestBodyGuard
 from meowdb.api.routers import (
     about,
@@ -88,7 +90,15 @@ class _NoCacheStaticMiddleware(BaseHTTPMiddleware):
 
 
 def create_app() -> FastAPI:
-    app = FastAPI(title="MeowDB", lifespan=_lifespan)
+    # API docs only for local development; the public site doesn't advertise its API.
+    docs = IS_LOCALHOST
+    app = FastAPI(
+        title="MeowDB",
+        lifespan=_lifespan,
+        docs_url="/docs" if docs else None,
+        redoc_url="/redoc" if docs else None,
+        openapi_url="/openapi.json" if docs else None,
+    )
 
     app.add_middleware(_NoCacheStaticMiddleware)
     # Added before SessionMiddleware so it runs inside it and can read the session.
@@ -107,6 +117,7 @@ def create_app() -> FastAPI:
         https_only=not IS_LOCALHOST,
         same_site="lax",
     )
+    app.add_middleware(SecurityAndLogMiddleware)
 
     app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
 
@@ -129,6 +140,8 @@ def create_app() -> FastAPI:
     @app.get("/{full_path:path}", include_in_schema=False)
     async def spa_catch_all(full_path: str, request: Request) -> HTMLResponse:
         html = _INDEX_HTML.read_text(encoding="utf-8").replace("{{UPLOAD_ACCEPT}}", UPLOAD_ACCEPT)
+        request.state.csp_nonce = secrets.token_urlsafe(16)
+        html = html.replace("{{CSP_NONCE}}", request.state.csp_nonce)
         bootstrap_json, preload = "null", ""
         try:
             db = request.app.state.db
