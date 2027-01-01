@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import logging
 import time
 
@@ -27,9 +28,12 @@ _RECORD_TTL_SECONDS = 3600
 
 def _client_ip(request: Request) -> str:
     if not IS_LOCALHOST:
-        cf_ip = request.headers.get("cf-connecting-ip")
-        if cf_ip:
-            return cf_ip
+        # Cloudflare sets this itself; anything that isn't an address (spaces, quotes) is
+        # ignored so it can't reach the logs or the limiters.
+        try:
+            return str(ipaddress.ip_address(request.headers.get("cf-connecting-ip", "")))
+        except ValueError:
+            pass
     return request.client.host if request.client else "unknown"
 
 

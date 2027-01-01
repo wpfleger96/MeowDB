@@ -1133,6 +1133,24 @@ def test_startup_sweep_removes_other_password_and_expired_sessions(tmp_path):
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize(
+    ("header", "logged"),
+    [("203.0.113.7", "203.0.113.7"), ('1.2.3.4" injected', "testclient")],
+)
+def test_login_failure_logs_valid_cf_address_only(auth_client, caplog, header, logged):
+    from meowdb.api import auth as auth_module
+
+    auth_module._failed_attempts.clear()
+    with caplog.at_level("WARNING", logger="meowdb.api.auth"):
+        auth_client.post(
+            "/api/auth/login", json={"password": "wrong"}, headers={"cf-connecting-ip": header}
+        )
+
+    assert f"Login failure from {logged} (attempt 1)" in caplog.text
+    auth_module._failed_attempts.clear()
+
+
+@pytest.mark.integration
 def test_copied_cookie_after_logout_returns_401(auth_client):
     auth_client.post("/api/auth/login", json={"password": _TEST_PASSWORD})
     copied = dict(auth_client.cookies)
