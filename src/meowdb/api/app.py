@@ -61,13 +61,15 @@ async def _lifespan(app: FastAPI) -> AsyncGenerator[None]:
             "MEOWDB_CORS_ORIGINS resolved to empty list — all cross-origin requests will be blocked"
         )
 
-    if SESSION_SECRET in ("", _DEFAULT_SESSION_SECRET) and not IS_LOCALHOST:
+    if SESSION_SECRET.strip() in ("", _DEFAULT_SESSION_SECRET) and not IS_LOCALHOST:
         raise RuntimeError("MEOWDB_SESSION_SECRET must be set to a random value off localhost")
 
     for directory in (DATA_DIR, WAV_DIR, MP3_DIR, STAGING_DIR, PHOTOS_DIR):
         directory.mkdir(parents=True, exist_ok=True)
 
     app.state.db = MeowDB(DB_PATH)
+    # Otherwise switching the password back would revive sessions made under it.
+    app.state.db.delete_stale_auth_sessions(auth.password_fingerprint())
     yield
     app.state.db.close()
 

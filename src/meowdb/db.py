@@ -398,16 +398,22 @@ class MeowDB:
         session_id = secrets.token_urlsafe(32)
         with self._lock:
             # Sign-in is rare, so it is also when ended sessions get swept.
-            self._conn.execute(
-                "DELETE FROM auth_sessions WHERE expires_at <= ? OR password_fingerprint != ?",
-                (time.time(), password_fingerprint),
-            )
+            self.delete_stale_auth_sessions(password_fingerprint)
             self._conn.execute(
                 "INSERT INTO auth_sessions (id, password_fingerprint, expires_at) VALUES (?, ?, ?)",
                 (session_id, password_fingerprint, expires_at),
             )
             self._conn.commit()
         return session_id
+
+    def delete_stale_auth_sessions(self, password_fingerprint: str | None) -> None:
+        """Delete expired sessions and any from another password (all, when none is set)."""
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM auth_sessions WHERE expires_at <= ? OR password_fingerprint IS NOT ?",
+                (time.time(), password_fingerprint),
+            )
+            self._conn.commit()
 
     def is_auth_session_valid(self, session_id: str, password_fingerprint: str) -> bool:
         with self._lock:

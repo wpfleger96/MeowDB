@@ -1075,6 +1075,64 @@ def test_repeat_lockout_doubles(auth_client):
 
 
 @pytest.mark.integration
+def test_failure_record_over_an_hour_old_is_dropped(auth_client):
+    from meowdb.api import auth as auth_module
+
+    auth_module._failed_attempts.clear()
+    for _ in range(5):
+        auth_client.post("/api/auth/login", json={"password": "wrong"})
+
+    with patch("meowdb.api.auth.time") as mock_time:
+        mock_time.time.return_value = time.time() + 3601
+        resp = auth_client.post("/api/auth/login", json={"password": "wrong"})
+
+    assert resp.status_code == 401
+    assert auth_module._failed_attempts.popitem()[1][0] == 1
+
+
+@pytest.mark.unit
+def test_failure_records_evict_oldest_past_cap():
+    from meowdb.api import auth as auth_module
+
+    auth_module._failed_attempts.clear()
+    with patch("meowdb.api.auth._MAX_TRACKED_ADDRESSES", 3):
+        for ip in ("a", "b", "c", "a", "d"):
+            auth_module._record_failure(ip)
+
+    assert list(auth_module._failed_attempts) == ["c", "a", "d"]
+    auth_module._failed_attempts.clear()
+
+
+@pytest.mark.integration
+def test_second_login_deletes_previous_session_row(auth_client):
+    auth_client.post("/api/auth/login", json={"password": _TEST_PASSWORD})
+    auth_client.post("/api/auth/login", json={"password": _TEST_PASSWORD})
+
+    db = auth_client.app.state.db
+    assert db._conn.execute("SELECT COUNT(*) FROM auth_sessions").fetchone()[0] == 1
+
+
+@pytest.mark.unit
+def test_startup_sweep_removes_other_password_and_expired_sessions(tmp_path):
+    from meowdb.db import MeowDB
+
+    db = MeowDB(tmp_path / "db.sqlite")
+    keep = db.create_auth_session("current", time.time() + 60)
+    db._conn.executemany(
+        "INSERT INTO auth_sessions VALUES (?, ?, ?)",
+        [("old", "previous", time.time() + 60), ("expired", "current", time.time() - 1)],
+    )
+    db.delete_stale_auth_sessions("current")
+
+    rows = db._conn.execute("SELECT id FROM auth_sessions").fetchall()
+    assert [r[0] for r in rows] == [keep]
+
+    db.delete_stale_auth_sessions(None)
+    assert db._conn.execute("SELECT COUNT(*) FROM auth_sessions").fetchone()[0] == 0
+    db.close()
+
+
+@pytest.mark.integration
 def test_copied_cookie_after_logout_returns_401(auth_client):
     auth_client.post("/api/auth/login", json={"password": _TEST_PASSWORD})
     copied = dict(auth_client.cookies)
@@ -1100,7 +1158,7 @@ def test_password_change_ends_existing_sessions_401(auth_client):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("secret", ["", "local-dev-secret-not-for-production"])
+@pytest.mark.parametrize("secret", ["", "   ", "local-dev-secret-not-for-production"])
 def test_startup_off_localhost_without_session_secret_fails(tmp_dirs, secret):
     with (
         patch("meowdb.api.app.DB_PATH", tmp_dirs["db"]),

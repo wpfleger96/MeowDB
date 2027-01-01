@@ -20,7 +20,9 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 _failed_attempts: dict[str, tuple[int, float]] = {}
 _MAX_ATTEMPTS = 5
 _LOCKOUT_BASE_SECONDS = 30
-_CLEANUP_THRESHOLD = 1000
+_MAX_TRACKED_ADDRESSES = 1000
+# Also the longest lockout, so a record is only dropped once it can no longer lock anyone out.
+_RECORD_TTL_SECONDS = 3600
 
 
 def _client_ip(request: Request) -> str:
@@ -35,46 +37,44 @@ def _check_lockout(ip: str) -> None:
     if ip not in _failed_attempts:
         return
     count, last_time = _failed_attempts[ip]
+    if time.time() - last_time > _RECORD_TTL_SECONDS:
+        del _failed_attempts[ip]
+        return
     if count < _MAX_ATTEMPTS:
         return
     exponent = min(count - _MAX_ATTEMPTS, 7)
-    lockout_duration = min(_LOCKOUT_BASE_SECONDS * (2**exponent), 3600)
+    lockout_duration = min(_LOCKOUT_BASE_SECONDS * (2**exponent), _RECORD_TTL_SECONDS)
     # The count is kept after the lockout ends, so each further failure doubles it.
     if time.time() - last_time < lockout_duration:
         raise HTTPException(status_code=429, detail="Too many failed attempts. Try again later.")
 
 
 def _record_failure(ip: str) -> None:
-    count = _failed_attempts.get(ip, (0, 0.0))[0]
+    # Re-inserting keeps the dict ordered by last failure, oldest first.
+    count = _failed_attempts.pop(ip, (0, 0.0))[0]
     _failed_attempts[ip] = (count + 1, time.time())
-    if len(_failed_attempts) > _CLEANUP_THRESHOLD:
-        _cleanup_stale_entries()
+    while len(_failed_attempts) > _MAX_TRACKED_ADDRESSES:
+        del _failed_attempts[next(iter(_failed_attempts))]
 
 
 def _record_success(ip: str) -> None:
     _failed_attempts.pop(ip, None)
 
 
-def _cleanup_stale_entries() -> None:
-    now = time.time()
-    stale = [ip for ip, (_, ts) in _failed_attempts.items() if now - ts > 3600]
-    for ip in stale:
-        del _failed_attempts[ip]
-
-
 SESSION_MAX_AGE_SECONDS = 7 * 24 * 3600
 
 
-def _password_fingerprint() -> str:
-    return hashlib.sha256(PASSWORD_HASH.encode()).hexdigest()
+def password_fingerprint() -> str | None:
+    return hashlib.sha256(PASSWORD_HASH.encode()).hexdigest() if PASSWORD_HASH else None
 
 
 def _has_live_session(conn: HTTPConnection) -> bool:
     session_id = conn.session.get("sid")
+    fingerprint = password_fingerprint()
     return (
-        bool(PASSWORD_HASH)
+        fingerprint is not None
         and isinstance(session_id, str)
-        and conn.app.state.db.is_auth_session_valid(session_id, _password_fingerprint())
+        and conn.app.state.db.is_auth_session_valid(session_id, fingerprint)
     )
 
 
@@ -110,9 +110,9 @@ async def login(body: LoginRequest, request: Request) -> dict[str, str]:
 
     if valid:
         _record_success(ip)
-        request.session.clear()
+        _end_session(request)
         request.session["sid"] = request.app.state.db.create_auth_session(
-            _password_fingerprint(), time.time() + SESSION_MAX_AGE_SECONDS
+            password_fingerprint(), time.time() + SESSION_MAX_AGE_SECONDS
         )
         _logger.info("Login success from %s", ip)
         return {"status": "ok"}
@@ -122,12 +122,16 @@ async def login(body: LoginRequest, request: Request) -> dict[str, str]:
     raise HTTPException(status_code=401, detail="Invalid password")
 
 
-@router.post("/logout")
-async def logout(request: Request) -> dict[str, str]:
+def _end_session(request: Request) -> None:
     session_id = request.session.get("sid")
     if isinstance(session_id, str):
         request.app.state.db.delete_auth_session(session_id)
     request.session.clear()
+
+
+@router.post("/logout")
+async def logout(request: Request) -> dict[str, str]:
+    _end_session(request)
     return {"status": "ok"}
 
 
