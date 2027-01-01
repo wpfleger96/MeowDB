@@ -1358,7 +1358,7 @@ requires-dist = [
     { name = "bcrypt", specifier = ">=4.0" },
     { name = "boto3", specifier = ">=1.35" },
     { name = "click", specifier = ">=8.1" },
-    { name = "fastapi", specifier = ">=0.115" },
+    { name = "fastapi", specifier = ">=0.170" },
     { name = "itsdangerous", specifier = ">=2.0" },
     { name = "noisereduce", specifier = ">=3.0" },
     { name = "numpy", specifier = ">=2.1" },

@@ -12,6 +12,7 @@ from pydub import AudioSegment
 from pydub.silence import detect_leading_silence
 from scipy.signal import butter, sosfilt
 
+from meowdb.media import load_audio
 from meowdb.models import ProcessingResult, ProcessorConfig, SoundSegment
 
 # Envelope framing shared by the VAD and the canine rise-time test
@@ -171,7 +172,7 @@ class SoundProcessor:
         )
 
     def _load(self, path: Path) -> tuple[AudioSegment, np.ndarray, int]:
-        audio = AudioSegment.from_file(str(path))
+        audio = load_audio(path)
         audio = audio.set_channels(1)
         # Resampling to 44100 cannot invent bandwidth the source never had, so the
         # native rate is what the highpass reference band must be judged against

@@ -3,6 +3,9 @@ from __future__ import annotations
 import logging
 import time
 
+from collections.abc import Mapping
+from typing import Any
+
 import bcrypt
 
 from fastapi import APIRouter, HTTPException, Request, status
@@ -60,10 +63,12 @@ def _cleanup_stale_entries() -> None:
         del _failed_attempts[ip]
 
 
+def is_authenticated(session: Mapping[str, Any]) -> bool:
+    return (not PASSWORD_HASH and IS_LOCALHOST) or bool(session.get("authenticated"))
+
+
 async def require_auth(request: Request) -> None:
-    if not PASSWORD_HASH and IS_LOCALHOST:
-        return
-    if not request.session.get("authenticated"):
+    if not is_authenticated(request.session):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required"
         )
