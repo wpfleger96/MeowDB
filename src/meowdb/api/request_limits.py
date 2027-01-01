@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import re
 
-from starlette.datastructures import Headers
 from starlette.middleware.body_limit import RequestBodyLimitMiddleware
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -36,10 +35,10 @@ class RequestBodyGuard:
             await self.app(scope, receive, send)
             return
 
-        headers = Headers(scope=scope)
-        has_body = headers.get("content-length", "0") != "0" or "transfer-encoding" in headers
+        # Decided by method, not by length headers: HTTP/2 can send a body with neither.
         if (
-            has_body
+            scope["method"] not in ("GET", "HEAD", "OPTIONS")
+            and scope["path"].startswith("/api/")
             and not _PUBLIC_BODY_ROUTE.fullmatch(scope["path"])
             and not is_authenticated(scope["session"])
         ):

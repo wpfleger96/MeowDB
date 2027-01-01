@@ -14,7 +14,10 @@ pytestmark = pytest.mark.unit
 
 
 def _run(
-    path: str, headers: list[tuple[bytes, bytes]], authenticated: bool = False
+    path: str,
+    headers: list[tuple[bytes, bytes]],
+    authenticated: bool = False,
+    method: str = "POST",
 ) -> tuple[list[MutableMapping[str, Any]], int]:
     """Run the guard around an app that reads the body; return sent messages and body reads."""
     reads = 0
@@ -31,7 +34,7 @@ def _run(
     async def app(scope: Any, receive: Any, send: Any) -> None:
         await receive()
 
-    scope = {"type": "http", "method": "POST", "path": path, "headers": headers, "session": {}}
+    scope = {"type": "http", "method": method, "path": path, "headers": headers, "session": {}}
     with (
         patch("meowdb.api.auth.PASSWORD_HASH", "hash"),
         patch("meowdb.api.auth.IS_LOCALHOST", False),
@@ -76,8 +79,15 @@ def test_unauthenticated_body_on_public_route_reaches_app(path: str) -> None:
     assert reads == 1
 
 
-def test_bodyless_request_reaches_app() -> None:
-    sent, reads = _run("/api/sounds/abc", [])
+def test_unauthenticated_post_without_length_headers_refused_401() -> None:
+    sent, reads = _run("/api/ingest", [])
+
+    assert sent[0]["status"] == 401
+    assert reads == 0
+
+
+def test_get_reaches_app() -> None:
+    sent, reads = _run("/api/sounds/abc", [], method="GET")
 
     assert sent == []
     assert reads == 1
