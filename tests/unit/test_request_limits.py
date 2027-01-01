@@ -6,7 +6,11 @@ from collections.abc import MutableMapping
 from typing import Any
 from unittest.mock import patch
 
+import pytest
+
 from meowdb.api.request_limits import UploadAuthGuard
+
+pytestmark = pytest.mark.unit
 
 
 def _run(content_type: str, session: dict[str, Any]) -> tuple[list[MutableMapping[str, Any]], int]:

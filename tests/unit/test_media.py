@@ -11,7 +11,10 @@ import pytest
 
 from meowdb.media import load_audio
 
-pytestmark = pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+pytestmark = [
+    pytest.mark.unit,
+    pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed"),
+]
 
 
 def test_load_audio_decodes_wav_to_16_bit(tmp_path: Path, silent_wav_bytes: bytes) -> None:
