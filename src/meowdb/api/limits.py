@@ -24,9 +24,13 @@ class RateLimit:
     # async so it runs on the event loop: no two calls mutate _hits at once.
     async def __call__(self, request: Request) -> None:
         now = time.monotonic()
+        ip = _client_ip(request)
+        # Re-inserting keeps the dict in least-recently-seen order, so the first
+        # key is always the one to evict when the table is full.
+        hits = self._hits.pop(ip, None) or deque()
+        self._hits[ip] = hits
         if len(self._hits) > _MAX_TRACKED:
-            self._hits = {ip: h for ip, h in self._hits.items() if now - h[-1] < self._window}
-        hits = self._hits.setdefault(_client_ip(request), deque())
+            del self._hits[next(iter(self._hits))]
         while hits and now - hits[0] >= self._window:
             hits.popleft()
         if len(hits) >= self._limit:

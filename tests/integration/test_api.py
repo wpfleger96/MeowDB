@@ -1990,6 +1990,7 @@ def test_api_docs_disabled_off_localhost(tmp_dirs):
         patch("meowdb.api.app._STATIC_DIR", tmp_dirs["static"]),
         patch("meowdb.api.app._INDEX_HTML", tmp_dirs["static"] / "index.html"),
         patch("meowdb.api.app.IS_LOCALHOST", False),
+        patch("meowdb.api.app.SESSION_SECRET", "test-secret-key"),
         TestClient(create_app()) as tc,
     ):
         for path in ("/docs", "/redoc", "/openapi.json"):
@@ -2040,3 +2041,19 @@ def test_request_log_uses_cloudflare_address(client, caplog):
     ):
         client.get("/health")
     assert any(r.getMessage().startswith('203.0.113.7 "GET /health" 200') for r in caplog.records)
+
+
+@pytest.mark.integration
+def test_rate_limit_table_evicts_oldest_address_at_cap():
+    import asyncio
+
+    from types import SimpleNamespace
+
+    from meowdb.api import limits
+
+    limit = limits.RateLimit(limit=1, window=60)
+    with patch("meowdb.api.limits._MAX_TRACKED", 3):
+        for ip in ("a", "b", "c", "d"):
+            with patch("meowdb.api.limits._client_ip", return_value=ip):
+                asyncio.run(limit(SimpleNamespace()))  # type: ignore[arg-type]
+    assert list(limit._hits) == ["b", "c", "d"]
