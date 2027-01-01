@@ -384,29 +384,61 @@ def test_increment_play_count_missing_id(tmp_db: MeowDB) -> None:
 
 
 @pytest.mark.unit
-def test_record_feedback_upvote(tmp_db: MeowDB) -> None:
+def test_cast_vote_new_visitors_each_count(tmp_db: MeowDB) -> None:
     sound_id = tmp_db.add(_sound(_aid(tmp_db)))
-    assert tmp_db.record_feedback(sound_id, is_upvote=True) is True
-    assert tmp_db.record_feedback(sound_id, is_upvote=True) is True
+    assert tmp_db.cast_vote(sound_id, "v1", is_upvote=True) is True
+    assert tmp_db.cast_vote(sound_id, "v2", is_upvote=True) is True
+    assert tmp_db.cast_vote(sound_id, "v3", is_upvote=False) is True
     result = tmp_db.get_by_id(sound_id)
     assert result is not None
     assert result["upvote_count"] == 2
-    assert result["downvote_count"] == 0
+    assert result["downvote_count"] == 1
 
 
 @pytest.mark.unit
-def test_record_feedback_downvote(tmp_db: MeowDB) -> None:
+def test_cast_vote_repeat_is_noop(tmp_db: MeowDB) -> None:
     sound_id = tmp_db.add(_sound(_aid(tmp_db)))
-    assert tmp_db.record_feedback(sound_id, is_upvote=False) is True
+    tmp_db.cast_vote(sound_id, "v1", is_upvote=True)
+    assert tmp_db.cast_vote(sound_id, "v1", is_upvote=True) is True
     result = tmp_db.get_by_id(sound_id)
     assert result is not None
-    assert result["downvote_count"] == 1
-    assert result["upvote_count"] == 0
+    assert result["upvote_count"] == 1
 
 
 @pytest.mark.unit
-def test_record_feedback_missing_id(tmp_db: MeowDB) -> None:
-    assert tmp_db.record_feedback("nonexistent", is_upvote=True) is False
+def test_cast_vote_switch_moves_own_vote(tmp_db: MeowDB) -> None:
+    sound_id = tmp_db.add(_sound(_aid(tmp_db)))
+    tmp_db.cast_vote(sound_id, "v1", is_upvote=True)
+    tmp_db.cast_vote(sound_id, "v2", is_upvote=True)
+    tmp_db.cast_vote(sound_id, "v1", is_upvote=False)
+    result = tmp_db.get_by_id(sound_id)
+    assert result is not None
+    assert result["upvote_count"] == 1
+    assert result["downvote_count"] == 1
+
+
+@pytest.mark.unit
+def test_cast_vote_never_subtracts_others(tmp_db: MeowDB) -> None:
+    sound_id = tmp_db.add(_sound(_aid(tmp_db)))
+    tmp_db.cast_vote(sound_id, "v1", is_upvote=True)
+    tmp_db.cast_vote(sound_id, "v2", is_upvote=False)
+    result = tmp_db.get_by_id(sound_id)
+    assert result is not None
+    assert result["upvote_count"] == 1
+    assert result["downvote_count"] == 1
+
+
+@pytest.mark.unit
+def test_cast_vote_missing_id(tmp_db: MeowDB) -> None:
+    assert tmp_db.cast_vote("nonexistent", "v1", is_upvote=True) is False
+
+
+@pytest.mark.unit
+def test_cast_vote_rows_deleted_with_sound(tmp_db: MeowDB) -> None:
+    sound_id = tmp_db.add(_sound(_aid(tmp_db)))
+    tmp_db.cast_vote(sound_id, "v1", is_upvote=True)
+    tmp_db.delete(sound_id)
+    assert tmp_db._conn.execute("SELECT COUNT(*) FROM sound_votes").fetchone()[0] == 0
 
 
 @pytest.mark.unit
@@ -414,9 +446,9 @@ def test_get_all_sort_most_downvoted(tmp_db: MeowDB) -> None:
     aid = _aid(tmp_db)
     id1 = tmp_db.add(_sound(aid))
     id2 = tmp_db.add(_sound(aid))
-    tmp_db.record_feedback(id1, is_upvote=False)
-    tmp_db.record_feedback(id2, is_upvote=False)
-    tmp_db.record_feedback(id2, is_upvote=False)
+    tmp_db.cast_vote(id1, "v1", is_upvote=False)
+    tmp_db.cast_vote(id2, "v2", is_upvote=False)
+    tmp_db.cast_vote(id2, "v3", is_upvote=False)
     results = tmp_db.get_all(sort="most_downvoted")
     assert results[0]["id"] == id2
 
@@ -426,9 +458,9 @@ def test_get_all_sort_most_upvoted(tmp_db: MeowDB) -> None:
     aid = _aid(tmp_db)
     id1 = tmp_db.add(_sound(aid))
     id2 = tmp_db.add(_sound(aid))
-    tmp_db.record_feedback(id1, is_upvote=True)
-    tmp_db.record_feedback(id2, is_upvote=True)
-    tmp_db.record_feedback(id1, is_upvote=True)
+    tmp_db.cast_vote(id1, "v4", is_upvote=True)
+    tmp_db.cast_vote(id2, "v5", is_upvote=True)
+    tmp_db.cast_vote(id1, "v6", is_upvote=True)
     results = tmp_db.get_all(sort="most_upvoted")
     assert results[0]["id"] == id1
 
@@ -438,39 +470,13 @@ def test_get_stats_includes_vote_leaderboards(tmp_db: MeowDB) -> None:
     aid = _aid(tmp_db)
     id1 = tmp_db.add(_sound(aid))
     id2 = tmp_db.add(_sound(aid))
-    tmp_db.record_feedback(id1, is_upvote=True)
-    tmp_db.record_feedback(id2, is_upvote=False)
+    tmp_db.cast_vote(id1, "v7", is_upvote=True)
+    tmp_db.cast_vote(id2, "v8", is_upvote=False)
     stats = tmp_db.get_stats()
     assert len(stats["most_upvoted"]) == 1
     assert stats["most_upvoted"][0]["id"] == id1
     assert len(stats["most_downvoted"]) == 1
     assert stats["most_downvoted"][0]["id"] == id2
-
-
-@pytest.mark.unit
-def test_switch_feedback(tmp_db: MeowDB) -> None:
-    sound_id = tmp_db.add(_sound(_aid(tmp_db)))
-    tmp_db.record_feedback(sound_id, is_upvote=True)
-    assert tmp_db.switch_feedback(sound_id, is_upvote=False) is True
-    result = tmp_db.get_by_id(sound_id)
-    assert result is not None
-    assert result["upvote_count"] == 0
-    assert result["downvote_count"] == 1
-
-
-@pytest.mark.unit
-def test_switch_feedback_prevents_negative(tmp_db: MeowDB) -> None:
-    sound_id = tmp_db.add(_sound(_aid(tmp_db)))
-    tmp_db.switch_feedback(sound_id, is_upvote=True)
-    result = tmp_db.get_by_id(sound_id)
-    assert result is not None
-    assert result["downvote_count"] == 0  # MAX(..., 0) prevents going negative
-    assert result["upvote_count"] == 1
-
-
-@pytest.mark.unit
-def test_switch_feedback_missing_id(tmp_db: MeowDB) -> None:
-    assert tmp_db.switch_feedback("nonexistent", is_upvote=True) is False
 
 
 # =============================================================================

@@ -15,6 +15,7 @@ from PIL import Image
 
 from meowdb import config
 from meowdb.api.app import create_app
+from meowdb.api.routers import sounds
 from meowdb.storage import _reset_s3_client
 
 with warnings.catch_warnings():
@@ -23,6 +24,13 @@ with warnings.catch_warnings():
 
 _S3_BUCKET = "test-meowdb"
 _S3_REGION = "us-east-1"
+
+
+@pytest.fixture(autouse=True)
+def _reset_rate_limits():
+    # The limits are module-level, and every TestClient request comes from one address.
+    for limit in (sounds._play_limit, sounds._vote_limit):
+        limit._hits.clear()
 
 
 def png_bytes() -> bytes:

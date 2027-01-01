@@ -101,16 +101,16 @@ async function recordPlay(id) {
 }
 
 /**
- * Record or switch a feedback vote.
+ * Set this browser's vote on a sound; the server replaces any earlier vote.
  * @param {string} id
- * @param {{ vote: 'up'|'down', previous?: 'up'|'down' }} body
+ * @param {'up'|'down'} vote
  * @returns {Promise<null>}
  */
-async function recordFeedback(id, body) {
+async function recordFeedback(id, vote) {
   return apiFetch(`/sounds/${id}/feedback`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
+    body: JSON.stringify({ vote }),
   });
 }
 
