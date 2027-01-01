@@ -29,6 +29,11 @@ jobs:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
           tag="${RELEASE_TAG:-$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)}"
+          # An empty tag would check out main and push it as :latest.
+          if [ -z "$tag" ]; then
+            echo "::error::Could not resolve the latest release tag"
+            exit 1
+          fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
       - name: Checkout
