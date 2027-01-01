@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.11.3](https://github.com/wpfleger96/MeowDB/compare/v0.11.2...v0.11.3) (2027-01-01)
+
+
+### Bug Fixes
+
+* **api:** refuse unauthenticated uploads before reading the body ([#146](https://github.com/wpfleger96/MeowDB/issues/146)) ([3d03679](https://github.com/wpfleger96/MeowDB/commit/3d03679b71d50e4eb1b61050594a2ebe27d4a8c9))
+* **api:** tie votes to a visitor cookie and harden public routes ([#150](https://github.com/wpfleger96/MeowDB/issues/150)) ([c6e5dbf](https://github.com/wpfleger96/MeowDB/commit/c6e5dbf6ca435b726bc1fbefcf333981581fece2))
+* **auth:** keep sessions on the server so logout and password changes end them ([#147](https://github.com/wpfleger96/MeowDB/issues/147)) ([fcc4983](https://github.com/wpfleger96/MeowDB/commit/fcc4983a38a260c7146435928145dbeee443f279))
+
+
+### Chores
+
+* **deps:** Lock file maintenance ([#143](https://github.com/wpfleger96/MeowDB/issues/143)) ([d049177](https://github.com/wpfleger96/MeowDB/commit/d049177200214999f9237ffd738e33bc65d28ab5))
+* **deps:** Lock file maintenance ([#145](https://github.com/wpfleger96/MeowDB/issues/145)) ([1220cf4](https://github.com/wpfleger96/MeowDB/commit/1220cf4f4156234c1c40b0b10ba676d1f5297b23))
+
+
+### Continuous Integration
+
+* **deploy:** rebuild the latest release monthly to pick up Debian security updates ([#148](https://github.com/wpfleger96/MeowDB/issues/148)) ([a9c9476](https://github.com/wpfleger96/MeowDB/commit/a9c947648794ba6939aab26a5b36926a51f93491))
+* pin deploy workflow actions to commit SHAs ([#149](https://github.com/wpfleger96/MeowDB/issues/149)) ([ff7ea2e](https://github.com/wpfleger96/MeowDB/commit/ff7ea2ed43ba9430de9028b16d10eeac0c2a9341))
+
 ## [0.11.2](https://github.com/wpfleger96/MeowDB/compare/v0.11.1...v0.11.2) (2026-12-17)
 
 
