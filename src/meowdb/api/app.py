@@ -61,10 +61,8 @@ async def _lifespan(app: FastAPI) -> AsyncGenerator[None]:
             "MEOWDB_CORS_ORIGINS resolved to empty list — all cross-origin requests will be blocked"
         )
 
-    if SESSION_SECRET == _DEFAULT_SESSION_SECRET and not IS_LOCALHOST:
-        _logger.warning(
-            "MEOWDB_SESSION_SECRET is using the default value — session cookies are forgeable"
-        )
+    if SESSION_SECRET in ("", _DEFAULT_SESSION_SECRET) and not IS_LOCALHOST:
+        raise RuntimeError("MEOWDB_SESSION_SECRET must be set to a random value off localhost")
 
     for directory in (DATA_DIR, WAV_DIR, MP3_DIR, STAGING_DIR, PHOTOS_DIR):
         directory.mkdir(parents=True, exist_ok=True)
@@ -103,7 +101,7 @@ def create_app() -> FastAPI:
     app.add_middleware(
         SessionMiddleware,
         secret_key=SESSION_SECRET,
-        max_age=7 * 24 * 3600,
+        max_age=auth.SESSION_MAX_AGE_SECONDS,
         https_only=not IS_LOCALHOST,
         same_site="lax",
     )

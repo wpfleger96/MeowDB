@@ -1,16 +1,15 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 import time
-
-from collections.abc import Mapping
-from typing import Any
 
 import bcrypt
 
 from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
+from starlette.requests import HTTPConnection
 
 from meowdb.config import IS_LOCALHOST, PASSWORD_HASH
 
@@ -40,9 +39,9 @@ def _check_lockout(ip: str) -> None:
         return
     exponent = min(count - _MAX_ATTEMPTS, 7)
     lockout_duration = min(_LOCKOUT_BASE_SECONDS * (2**exponent), 3600)
+    # The count is kept after the lockout ends, so each further failure doubles it.
     if time.time() - last_time < lockout_duration:
         raise HTTPException(status_code=429, detail="Too many failed attempts. Try again later.")
-    _failed_attempts.pop(ip, None)
 
 
 def _record_failure(ip: str) -> None:
@@ -63,12 +62,28 @@ def _cleanup_stale_entries() -> None:
         del _failed_attempts[ip]
 
 
-def is_authenticated(session: Mapping[str, Any]) -> bool:
-    return (not PASSWORD_HASH and IS_LOCALHOST) or bool(session.get("authenticated"))
+SESSION_MAX_AGE_SECONDS = 7 * 24 * 3600
+
+
+def _password_fingerprint() -> str:
+    return hashlib.sha256(PASSWORD_HASH.encode()).hexdigest()
+
+
+def _has_live_session(conn: HTTPConnection) -> bool:
+    session_id = conn.session.get("sid")
+    return (
+        bool(PASSWORD_HASH)
+        and isinstance(session_id, str)
+        and conn.app.state.db.is_auth_session_valid(session_id, _password_fingerprint())
+    )
+
+
+def is_authenticated(conn: HTTPConnection) -> bool:
+    return (not PASSWORD_HASH and IS_LOCALHOST) or _has_live_session(conn)
 
 
 async def require_auth(request: Request) -> None:
-    if not is_authenticated(request.session):
+    if not is_authenticated(request):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required"
         )
@@ -95,7 +110,10 @@ async def login(body: LoginRequest, request: Request) -> dict[str, str]:
 
     if valid:
         _record_success(ip)
-        request.session["authenticated"] = True
+        request.session.clear()
+        request.session["sid"] = request.app.state.db.create_auth_session(
+            _password_fingerprint(), time.time() + SESSION_MAX_AGE_SECONDS
+        )
         _logger.info("Login success from %s", ip)
         return {"status": "ok"}
 
@@ -106,13 +124,16 @@ async def login(body: LoginRequest, request: Request) -> dict[str, str]:
 
 @router.post("/logout")
 async def logout(request: Request) -> dict[str, str]:
+    session_id = request.session.get("sid")
+    if isinstance(session_id, str):
+        request.app.state.db.delete_auth_session(session_id)
     request.session.clear()
     return {"status": "ok"}
 
 
 def auth_status_payload(request: Request) -> dict[str, bool]:
     return {
-        "authenticated": bool(request.session.get("authenticated", False)),
+        "authenticated": _has_live_session(request),
         "auth_required": bool(PASSWORD_HASH) or not IS_LOCALHOST,
     }
 

@@ -6,6 +6,7 @@ import platform
 import re
 import shutil
 import sqlite3
+import time
 import warnings
 
 from collections.abc import Iterator
@@ -1047,10 +1048,69 @@ def test_brute_force_lockout_expires(auth_client):
     with mock_patch("meowdb.api.auth.time") as mock_time:
         mock_time.time.return_value = real_time + 31
         resp = auth_client.post("/api/auth/login", json={"password": "wrong"})
-        # After expiry, attempt counter resets and we get 401 (not 429)
+        # After expiry one more attempt is allowed and checked (401, not 429)
         assert resp.status_code == 401
 
     auth_module._failed_attempts.clear()
+
+
+@pytest.mark.integration
+def test_repeat_lockout_doubles(auth_client):
+    from meowdb.api import auth as auth_module
+
+    auth_module._failed_attempts.clear()
+    for _ in range(5):
+        auth_client.post("/api/auth/login", json={"password": "wrong"})
+
+    start = time.time()
+    with patch("meowdb.api.auth.time") as mock_time:
+        mock_time.time.return_value = start + 31
+        assert auth_client.post("/api/auth/login", json={"password": "wrong"}).status_code == 401
+        # The sixth failure locks for 60 s, not a fresh 30 s
+        mock_time.time.return_value = start + 31 + 45
+        resp = auth_client.post("/api/auth/login", json={"password": _TEST_PASSWORD})
+        assert resp.status_code == 429
+
+    auth_module._failed_attempts.clear()
+
+
+@pytest.mark.integration
+def test_copied_cookie_after_logout_returns_401(auth_client):
+    auth_client.post("/api/auth/login", json={"password": _TEST_PASSWORD})
+    copied = dict(auth_client.cookies)
+
+    auth_client.post("/api/auth/logout")
+    auth_client.cookies.update(copied)
+
+    resp = auth_client.patch("/api/sounds/nonexistent-id", json={"labels": ["test"]})
+    assert resp.status_code == 401
+
+
+@pytest.mark.integration
+def test_password_change_ends_existing_sessions_401(auth_client):
+    auth_client.post("/api/auth/login", json={"password": _TEST_PASSWORD})
+    new_hash = bcrypt.hashpw(b"a-new-password", bcrypt.gensalt()).decode()
+
+    with patch("meowdb.api.auth.PASSWORD_HASH", new_hash):
+        resp = auth_client.patch("/api/sounds/nonexistent-id", json={"labels": ["test"]})
+        status = auth_client.get("/api/auth/status").json()
+
+    assert resp.status_code == 401
+    assert status["authenticated"] is False
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("secret", ["", "local-dev-secret-not-for-production"])
+def test_startup_off_localhost_without_session_secret_fails(tmp_dirs, secret):
+    with (
+        patch("meowdb.api.app.DB_PATH", tmp_dirs["db"]),
+        patch("meowdb.api.app.DATA_DIR", tmp_dirs["data"]),
+        patch("meowdb.api.app.SESSION_SECRET", secret),
+        patch("meowdb.api.app.IS_LOCALHOST", False),
+        pytest.raises(RuntimeError, match="MEOWDB_SESSION_SECRET"),
+        TestClient(create_app()),
+    ):
+        pass
 
 
 @pytest.mark.integration
