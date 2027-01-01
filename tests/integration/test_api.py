@@ -959,6 +959,32 @@ def test_login_grants_access_to_protected_endpoint(auth_client):
 
 
 @pytest.mark.integration
+def test_form_encoded_ingest_without_session_returns_401(auth_client):
+    resp = auth_client.post(
+        "/api/ingest",
+        content=b"a=" + b"x" * 4096,
+        headers={"content-type": "application/x-www-form-urlencoded"},
+    )
+    assert resp.status_code == 401
+
+
+@pytest.mark.integration
+def test_oversized_declared_upload_without_session_returns_json_401(auth_client):
+    animal_id = auth_client.app.state.db.get_animals()[0]["id"]
+    resp = auth_client.post(
+        f"/api/animals/{animal_id}/photos",
+        content=b"x" * (5 * 1024 * 1024),
+        headers={
+            "content-type": "multipart/form-data; boundary=x",
+            "origin": "http://localhost:8000",
+        },
+    )
+    assert resp.status_code == 401
+    assert resp.json() == {"detail": "Authentication required"}
+    assert resp.headers["access-control-allow-origin"] == "http://localhost:8000"
+
+
+@pytest.mark.integration
 def test_ingest_requires_auth(auth_client, silent_wav_bytes):
     wav_bytes = silent_wav_bytes
     resp = auth_client.post(
