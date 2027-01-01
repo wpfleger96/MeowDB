@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import shutil
@@ -22,15 +23,18 @@ from meowdb.api.models import (
     IngestJobResponse,
     IngestSegmentResponse,
 )
+from meowdb.api.request_limits import MAX_UPLOAD_BYTES
 from meowdb.api.streaming import safe_path, save_upload, stream_file
 from meowdb.config import ALLOWED_MEDIA_SUFFIXES, MP3_DIR, STAGING_DIR, VIDEO_SUFFIXES, WAV_DIR
+from meowdb.media import load_audio
 from meowdb.similarity import update_library_uniqueness
 from meowdb.storage import is_s3_enabled, mp3_key, upload_to_s3, wav_key
 
 router = APIRouter(dependencies=[Depends(require_auth)])
 logger = logging.getLogger(__name__)
 
-_MAX_UPLOAD_BYTES = 500 * 1024 * 1024
+# Decoding and segmentation are CPU- and memory-heavy on a 1 GB container: one at a time.
+_processing_lock = asyncio.Lock()
 
 
 async def _upload_committed_to_s3(db: Any, sound_ids: list[str]) -> None:
@@ -91,11 +95,9 @@ def _resolve_staging_path(job_id: str, prefer_audio: bool = False) -> Path:
 
 
 def _extract_audio_from_video(source_path: Path, staging_dir: Path) -> None:
-    from pydub import AudioSegment
-
     audio_path = staging_dir / "source_audio.wav"
     try:
-        audio = AudioSegment.from_file(str(source_path))
+        audio = load_audio(source_path)
     except Exception as exc:
         raise HTTPException(
             status_code=400, detail="Could not extract audio from video file"
@@ -105,7 +107,12 @@ def _extract_audio_from_video(source_path: Path, staging_dir: Path) -> None:
     audio.export(str(audio_path), format="wav")
 
 
-@router.post("/ingest", response_model=IngestJobResponse, status_code=202)
+@router.post(
+    "/ingest",
+    response_model=IngestJobResponse,
+    status_code=202,
+    max_body_size=MAX_UPLOAD_BYTES,
+)
 async def create_ingest_job(
     request: Request,
     file: UploadFile,
@@ -129,7 +136,7 @@ async def create_ingest_job(
 
     temp_path = job_staging_dir / f"source{suffix}"
     try:
-        await save_upload(file, temp_path, _MAX_UPLOAD_BYTES, "Upload exceeds 500 MB limit")
+        await save_upload(file, temp_path, MAX_UPLOAD_BYTES, "Upload exceeds 500 MB limit")
     except HTTPException:
         temp_path.unlink(missing_ok=True)
         shutil.rmtree(job_staging_dir, ignore_errors=True)
@@ -145,7 +152,8 @@ async def create_ingest_job(
 
     if suffix in VIDEO_SUFFIXES:
         try:
-            await run_in_threadpool(_extract_audio_from_video, temp_path, job_staging_dir)
+            async with _processing_lock:
+                await run_in_threadpool(_extract_audio_from_video, temp_path, job_staging_dir)
         except HTTPException:
             shutil.rmtree(job_staging_dir, ignore_errors=True)
             db.delete_job(job_id)
@@ -305,7 +313,8 @@ async def detect_regions(job_id: str, request: Request) -> DetectResponse:
     source_path = _resolve_staging_path(job_id)
     try:
         processor = _processor_for_job(db, job)
-        result = await run_in_threadpool(processor.detect_only, source_path)
+        async with _processing_lock:
+            result = await run_in_threadpool(processor.detect_only, source_path)
     except HTTPException:
         raise
     except ValueError as exc:
@@ -337,9 +346,10 @@ async def clip_and_commit(job_id: str, body: ClipRequest, request: Request) -> C
     regions = [(r.start_ms, r.end_ms) for r in body.regions]
     try:
         processor = _processor_for_job(db, job)
-        segments = await run_in_threadpool(
-            processor.process_clips, source_path, regions, staging_dir
-        )
+        async with _processing_lock:
+            segments = await run_in_threadpool(
+                processor.process_clips, source_path, regions, staging_dir
+            )
     except HTTPException:
         raise
     except ValueError as exc:

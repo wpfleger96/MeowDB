@@ -21,6 +21,7 @@ from meowdb.api.models import (
     PhotoListResponse,
     PhotoResponse,
 )
+from meowdb.api.request_limits import MAX_PHOTO_BYTES
 from meowdb.api.streaming import safe_path, save_upload
 from meowdb.config import MP3_DIR, PHOTOS_DIR, WAV_DIR
 from meowdb.photos import optimize_photo
@@ -40,7 +41,6 @@ _logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/animals", tags=["animals"])
 
-_MAX_PHOTO_BYTES = 20 * 1024 * 1024
 _ALLOWED_SUFFIXES = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".heif"}
 
 
@@ -139,7 +139,12 @@ async def list_animal_photos(animal_id: str, request: Request) -> PhotoListRespo
     return PhotoListResponse(items=[photo_to_response(p) for p in photos])
 
 
-@router.post("/{animal_id}/photos", response_model=PhotoResponse, status_code=201)
+@router.post(
+    "/{animal_id}/photos",
+    response_model=PhotoResponse,
+    status_code=201,
+    max_body_size=MAX_PHOTO_BYTES,
+)
 async def upload_animal_photo(
     animal_id: str,
     request: Request,
@@ -161,7 +166,7 @@ async def upload_animal_photo(
     dest_path = PHOTOS_DIR / dest_filename
 
     try:
-        await save_upload(file, dest_path, _MAX_PHOTO_BYTES, "Photo exceeds 20 MB limit")
+        await save_upload(file, dest_path, MAX_PHOTO_BYTES, "Photo exceeds 20 MB limit")
     except HTTPException:
         dest_path.unlink(missing_ok=True)
         raise
@@ -169,13 +174,18 @@ async def upload_animal_photo(
         dest_path.unlink(missing_ok=True)
         raise HTTPException(status_code=500, detail="Failed to store upload") from err
 
+    # Publishing the original on failure would skip the metadata strip and serve
+    # arbitrary bytes as an image, so an unreadable photo is refused.
+    optimized_path = dest_path.with_suffix(".webp")
     try:
-        optimized_path = optimize_photo(dest_path)
-        dest_filename = optimized_path.name
+        await run_in_threadpool(optimize_photo, dest_path)
+    except Exception as exc:
+        optimized_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="Could not read image") from exc
+    finally:
         if dest_path != optimized_path:
             dest_path.unlink(missing_ok=True)
-    except Exception:
-        _logger.warning("Photo optimization failed for %s, using original", dest_filename)
+    dest_filename = optimized_path.name
 
     if is_s3_enabled():
         final_path = PHOTOS_DIR / dest_filename

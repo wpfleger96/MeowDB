@@ -19,6 +19,7 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from meowdb.api import auth
 from meowdb.api.converters import photo_to_response
+from meowdb.api.request_limits import MAX_BODY_BYTES, UploadAuthGuard
 from meowdb.api.routers import (
     about,
     animals,
@@ -87,9 +88,11 @@ class _NoCacheStaticMiddleware(BaseHTTPMiddleware):
 
 
 def create_app() -> FastAPI:
-    app = FastAPI(title="MeowDB", lifespan=_lifespan)
+    app = FastAPI(title="MeowDB", lifespan=_lifespan, max_body_size=MAX_BODY_BYTES)
 
     app.add_middleware(_NoCacheStaticMiddleware)
+    # Added before SessionMiddleware so it runs inside it and can read the session.
+    app.add_middleware(UploadAuthGuard)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=CORS_ORIGINS,
