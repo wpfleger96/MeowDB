@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import warnings
 
+from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import patch
 
@@ -23,6 +24,7 @@ with warnings.catch_warnings():
     from starlette.testclient import TestClient
 
 from meowdb.api.app import create_app
+from meowdb.api.request_limits import MAX_BODY_BYTES, MAX_PHOTO_BYTES
 
 _TEST_PASSWORD = "hunter2"
 _TEST_HASH = bcrypt.hashpw(_TEST_PASSWORD.encode(), bcrypt.gensalt()).decode()
@@ -957,6 +959,32 @@ def test_login_grants_access_to_protected_endpoint(auth_client):
 
 
 @pytest.mark.integration
+def test_form_encoded_ingest_without_session_returns_401(auth_client):
+    resp = auth_client.post(
+        "/api/ingest",
+        content=b"a=" + b"x" * 4096,
+        headers={"content-type": "application/x-www-form-urlencoded"},
+    )
+    assert resp.status_code == 401
+
+
+@pytest.mark.integration
+def test_oversized_declared_upload_without_session_returns_json_401(auth_client):
+    animal_id = auth_client.app.state.db.get_animals()[0]["id"]
+    resp = auth_client.post(
+        f"/api/animals/{animal_id}/photos",
+        content=b"x" * (5 * 1024 * 1024),
+        headers={
+            "content-type": "multipart/form-data; boundary=x",
+            "origin": "http://localhost:8000",
+        },
+    )
+    assert resp.status_code == 401
+    assert resp.json() == {"detail": "Authentication required"}
+    assert resp.headers["access-control-allow-origin"] == "http://localhost:8000"
+
+
+@pytest.mark.integration
 def test_ingest_requires_auth(auth_client, silent_wav_bytes):
     wav_bytes = silent_wav_bytes
     resp = auth_client.post(
@@ -1376,6 +1404,52 @@ def test_animal_photo_upload_requires_auth(auth_client, tmp_dirs):
         files={"file": ("cat.png", _png_bytes(), "image/png")},
     )
     assert resp.status_code == 401
+
+
+@pytest.mark.integration
+def test_animal_photo_upload_unreadable_image_returns_400(client, tmp_dirs):
+    photos_dir = tmp_dirs["data"] / "photos"
+    photos_dir.mkdir(parents=True, exist_ok=True)
+    animal_id = client.app.state.db.get_animals()[0]["id"]
+
+    with patch("meowdb.api.routers.animals.PHOTOS_DIR", photos_dir):
+        resp = client.post(
+            f"/api/animals/{animal_id}/photos",
+            files={"file": ("cat.jpg", b"<html>not an image</html>", "image/jpeg")},
+        )
+
+    assert resp.status_code == 400
+    assert list(photos_dir.iterdir()) == []
+    assert client.app.state.db.get_photos(animal_id=animal_id) == []
+
+
+@pytest.mark.integration
+def test_json_body_without_length_over_limit_returns_413(client):
+    def chunks() -> Iterator[bytes]:
+        for _ in range(3):
+            yield b" " * (MAX_BODY_BYTES // 2)
+
+    resp = client.post(
+        "/api/auth/login", content=chunks(), headers={"content-type": "application/json"}
+    )
+
+    assert resp.status_code == 413
+
+
+@pytest.mark.integration
+def test_animal_photo_upload_over_limit_returns_413(client, tmp_dirs):
+    photos_dir = tmp_dirs["data"] / "photos"
+    photos_dir.mkdir(parents=True, exist_ok=True)
+    animal_id = client.app.state.db.get_animals()[0]["id"]
+
+    with patch("meowdb.api.routers.animals.PHOTOS_DIR", photos_dir):
+        resp = client.post(
+            f"/api/animals/{animal_id}/photos",
+            files={"file": ("cat.png", b"x" * (MAX_PHOTO_BYTES + 1), "image/png")},
+        )
+
+    assert resp.status_code == 413
+    assert list(photos_dir.iterdir()) == []
 
 
 @pytest.mark.integration
