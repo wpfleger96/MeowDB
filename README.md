@@ -17,7 +17,7 @@ Browser → Cloudflare (CDN/WAF/geo-block/rate-limit) → Cloudflare Tunnel → 
 - **Storage:** Bind-mounted `/data` directory on LXC container for SQLite + audio files
 - **CDN/Security:** Cloudflare proxy — DDoS protection, geo-blocking (US only), login rate limiting, bot protection
 - **Ingress:** Cloudflare Tunnel (`cloudflared`) — zero firewall changes, no public IP exposure
-- **Auth:** Shared password via bcrypt + Starlette `SessionMiddleware` (14-day HttpOnly cookies)
+- **Auth:** Shared password via bcrypt; sessions live in SQLite behind a signed 7-day HttpOnly cookie, so logout or a password change ends them
 - **Infrastructure as code:** Cloudflare DNS, WAF, and zone settings managed in [homelabconfigs](https://github.com/wpfleger96/homelabconfigs)
 
 ## Local Development
@@ -95,7 +95,7 @@ Infrastructure (LXC container, Cloudflare Tunnel, DNS) is managed in [homelabcon
 | `MEOWDB_PORT` | `8000` | Listen port |
 | `MEOWDB_CORS_ORIGINS` | `http://localhost:8000,...` | Comma-separated allowed CORS origins |
 | `MEOWDB_PASSWORD_HASH` | _(empty — auth disabled)_ | bcrypt hash of shared password |
-| `MEOWDB_SESSION_SECRET` | _(dev placeholder)_ | Signing key for session cookies |
+| `MEOWDB_SESSION_SECRET` | _(dev placeholder; required off localhost)_ | Signing key for session cookies |
 
 ## Infrastructure
 

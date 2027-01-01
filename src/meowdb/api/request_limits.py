@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 
 from starlette.middleware.body_limit import RequestBodyLimitMiddleware
+from starlette.requests import HTTPConnection
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -40,7 +41,7 @@ class RequestBodyGuard:
             scope["method"] not in ("GET", "HEAD", "OPTIONS")
             and scope["path"].startswith("/api/")
             and not _PUBLIC_BODY_ROUTE.fullmatch(scope["path"])
-            and not is_authenticated(scope["session"])
+            and not is_authenticated(HTTPConnection(scope))
         ):
             # Answered here, outside the body limit, so it stays a 401 whatever the declared length.
             response = JSONResponse({"detail": "Authentication required"}, status_code=401)

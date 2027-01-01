@@ -3,9 +3,11 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import secrets
 import shutil
 import sqlite3
 import threading
+import time
 import uuid
 
 from pathlib import Path
@@ -70,6 +72,16 @@ CREATE TABLE IF NOT EXISTS ingest_jobs (
 )
 """
 
+# Signed-in browsers. A row is deleted on logout; `password_fingerprint` ties it to the
+# password that created it, so changing MEOWDB_PASSWORD_HASH ends every session.
+_CREATE_AUTH_SESSIONS = """
+CREATE TABLE IF NOT EXISTS auth_sessions (
+    id TEXT PRIMARY KEY,
+    password_fingerprint TEXT NOT NULL,
+    expires_at REAL NOT NULL
+)
+"""
+
 _CREATE_INGEST_SEGMENTS = """
 CREATE TABLE IF NOT EXISTS ingest_segments (
     id TEXT PRIMARY KEY,
@@ -121,6 +133,7 @@ class MeowDB:
         self._conn.execute(_CREATE_ANIMAL_PHOTOS)
         self._conn.execute(_CREATE_INGEST_JOBS)
         self._conn.execute(_CREATE_INGEST_SEGMENTS)
+        self._conn.execute(_CREATE_AUTH_SESSIONS)
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_sounds_created_at ON sounds(created_at DESC)"
         )
@@ -376,6 +389,45 @@ class MeowDB:
             except Exception:
                 pass
             raise
+
+    # ------------------------------------------------------------------
+    # Auth sessions
+    # ------------------------------------------------------------------
+
+    def create_auth_session(self, password_fingerprint: str, expires_at: float) -> str:
+        session_id = secrets.token_urlsafe(32)
+        with self._lock:
+            # Sign-in is rare, so it is also when ended sessions get swept.
+            self.delete_stale_auth_sessions(password_fingerprint)
+            self._conn.execute(
+                "INSERT INTO auth_sessions (id, password_fingerprint, expires_at) VALUES (?, ?, ?)",
+                (session_id, password_fingerprint, expires_at),
+            )
+            self._conn.commit()
+        return session_id
+
+    def delete_stale_auth_sessions(self, password_fingerprint: str | None) -> None:
+        """Delete expired sessions and any from another password (all, when none is set)."""
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM auth_sessions WHERE expires_at <= ? OR password_fingerprint IS NOT ?",
+                (time.time(), password_fingerprint),
+            )
+            self._conn.commit()
+
+    def is_auth_session_valid(self, session_id: str, password_fingerprint: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM auth_sessions"
+                " WHERE id = ? AND password_fingerprint = ? AND expires_at > ?",
+                (session_id, password_fingerprint, time.time()),
+            ).fetchone()
+        return row is not None
+
+    def delete_auth_session(self, session_id: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM auth_sessions WHERE id = ?", (session_id,))
+            self._conn.commit()
 
     # ------------------------------------------------------------------
     # Helpers
