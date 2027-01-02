@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.11.4](https://github.com/wpfleger96/MeowDB/compare/v0.11.3...v0.11.4) (2027-01-02)
+
+
+### Continuous Integration
+
+* attest build provenance for published images ([#152](https://github.com/wpfleger96/MeowDB/issues/152)) ([df8b96a](https://github.com/wpfleger96/MeowDB/commit/df8b96a8f75747e6eef2e06e76fbcf19ed95f400))
+* sync CI workflow ([71e0907](https://github.com/wpfleger96/MeowDB/commit/71e09076ac12ccb25264b8b7b8459619b4e3fecf))
+* sync CI workflow ([98d2d10](https://github.com/wpfleger96/MeowDB/commit/98d2d105288255f6913469e2137f094f6eb01013))
+* sync release workflow ([5ff7196](https://github.com/wpfleger96/MeowDB/commit/5ff7196104cab459112c5bc0ce0af9fd30f2b67c))
+* sync release workflow ([c8512d5](https://github.com/wpfleger96/MeowDB/commit/c8512d5e5edccef7ff47912e2f602d874c3408ba))
+
 ## [0.11.3](https://github.com/wpfleger96/MeowDB/compare/v0.11.2...v0.11.3) (2027-01-01)
 
 
